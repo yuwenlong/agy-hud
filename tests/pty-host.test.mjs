@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
+  buildExitRepaint,
   buildOverlayWrite,
   closePtyHandle,
   createInputBuffer,
@@ -912,6 +913,23 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 });
     }
   });
+
+  test('buildExitRepaint repaints the last HUD frame only when the child started outside altscreen', () => {
+    const lines = ['│ header │', '  Google 5h   ██████ 100.00%', '  Google week ██████ 100.00%'];
+
+    const repaint = buildExitRepaint({ lines, cols: 80, rows: 24, alternateAtStart: false });
+    assert.ok(repaint.length > 0, 'must repaint when the child started on the normal screen');
+    assert.ok(repaint.includes('Google 5h'));
+    assert.ok(repaint.includes('Google week'), 'last HUD row must survive the altscreen teardown');
+    assert.ok(repaint.startsWith('\x1b[?25l'), 'must hide the cursor while repainting');
+    assert.ok(repaint.endsWith('\x1b[?25h'), 'must restore the cursor');
+    assert.equal(repaint.includes('\r'), false, 'must not emit CR that would push blank lines');
+
+    assert.equal(buildExitRepaint({ lines, cols: 80, rows: 24, alternateAtStart: true }), '', 'altscreen teardown already discards the frame');
+    assert.equal(buildExitRepaint({ lines: [], cols: 80, rows: 24, alternateAtStart: false }), '');
+    assert.equal(buildExitRepaint({ lines: null, cols: 80, rows: 24, alternateAtStart: false }), '');
+  });
+
 
   test('runPtyHost preserves inline normal buffer without forcing altscreen and paints relative updates', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-pty-inline-'));

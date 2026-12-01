@@ -378,6 +378,19 @@ export function truncateAnsiToWidth(str, maxWidth) {
   return out;
 }
 
+/**
+ * 子进程退出时的 HUD 补画序列。
+ * agy 被中断后常会离开备用屏并清屏，原先画在备用屏上的 HUD 会随切屏一起消失；
+ * 退出前把最后渲染的 HUD 行补画到当前屏，保证交还 shell 时内容完整。
+ * 返回空串表示无需补画。
+ */
+export function buildExitRepaint({ lines, cols, rows, alternateAtStart }) {
+  if (alternateAtStart || !Array.isArray(lines) || lines.length === 0) return '';
+  const take = lines.slice(0, Math.max(1, rows));
+  const body = take.map((line) => `\x1b[2K${truncateAnsiToWidth(line, cols)}`).join('\n');
+  return `\x1b[?25l${body}\x1b[0m\n\x1b[?25h`;
+}
+
 function normalizeHudFingerprint(line) {
   return stripAnsiAndNbsp(line)
     .trim()
@@ -754,6 +767,8 @@ export async function runPtyHost({
   let lastOutputAt = 0;
   let stopped = false;
   let exited = false;
+  // 启动时 agy 是否已在备用屏：用于区分「HUD 随备用屏丢失」与「本来就画在主屏」，避免退出时重复画一遍
+  const wasAlternateAtStart = terminal.buffer.active.type === 'alternate';
   let signaling = false;
   let outputFailure = false;
   let refreshInFlight = false;
@@ -768,6 +783,7 @@ export async function runPtyHost({
   let activeSlot = null;
   let mirrorBaseline = null;
   let paintedLines = null;
+  let lastRenderedLines = null;
   let childOutputSeq = 0;
   let paintedOutputSeq = 0;
 
@@ -930,6 +946,7 @@ export async function runPtyHost({
         activeSlot = { slotStart: slot.slotStart, slotCount: slot.slotCount };
         mirrorBaseline = currentMirrorSlice;
         paintedLines = overlay.writtenLines;
+        if (Array.isArray(rendered.lines) && rendered.lines.length > 0) lastRenderedLines = rendered.lines;
 
         if (overlay.changed && overlay.sequence && !outputFailure) {
           stdout.write(overlay.sequence);
@@ -1128,6 +1145,18 @@ export async function runPtyHost({
     process.off('SIGINT', onInterrupt);
     process.off('SIGHUP', onHangup);
     process.off('SIGTERM', onTerminate);
+
+    if (!outputFailure) {
+      try {
+        const repaint = buildExitRepaint({
+          lines: lastRenderedLines,
+          cols: terminal.cols,
+          rows: terminal.rows,
+          alternateAtStart: wasAlternateAtStart,
+        });
+        if (repaint) stdout.write(repaint);
+      } catch {}
+    }
 
     if (!outputFailure) {
       try {
