@@ -9,12 +9,14 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
-  buildExitRepaint,
   buildOverlayWrite,
   closePtyHandle,
   createInputBuffer,
   enterRawOutputMode,
   findHudSlots,
+  IDLE_REFRESH_MS,
+  IDLE_TAKEOVER_MS,
+  resolveIdleRefreshDelay,
   runPtyHost,
   stripWin32InputMode,
   TerminalDependencyError,
@@ -110,6 +112,37 @@ describe('runtime / pty-host stream filters & input buffer', () => {
     assert.ok(visibleDisplayWidth(cut) <= 8);
     assert.ok(cut.includes('\x1b]8;;\x1b\\'));
     assert.ok(cut.endsWith('\x1b[0m'));
+  });
+});
+
+describe('runtime / resolveIdleRefreshDelay', () => {
+  test('takes over refreshing only after agy stops writing the status snapshot', () => {
+    const last = 1_000_000;
+
+    // 刚写过状态：仍由 statusLine 驱动，外壳不接管
+    assert.equal(resolveIdleRefreshDelay({ now: last + 1_000, lastStateMtimeMs: last }), 0);
+
+    // 达到接管阈值：改为固定间隔轮询，让倒计时继续走
+    assert.equal(
+      resolveIdleRefreshDelay({ now: last + IDLE_TAKEOVER_MS, lastStateMtimeMs: last }),
+      IDLE_REFRESH_MS,
+    );
+    assert.equal(
+      resolveIdleRefreshDelay({ now: last + 30_000, lastStateMtimeMs: last }),
+      IDLE_REFRESH_MS,
+    );
+
+    // 尚未收到任何状态：不接管
+    assert.equal(resolveIdleRefreshDelay({ now: last, lastStateMtimeMs: 0 }), 0);
+  });
+});
+
+describe('runtime / resolveIdleRefreshDelay (idle takeover)', () => {
+  test('only takes over after agy stops writing the status snapshot', () => {
+    const last = 1_000_000;
+    assert.equal(resolveIdleRefreshDelay({ now: last + 1_000, lastStateMtimeMs: last }), 0);
+    assert.equal(resolveIdleRefreshDelay({ now: last + IDLE_TAKEOVER_MS, lastStateMtimeMs: last }), IDLE_REFRESH_MS);
+    assert.equal(resolveIdleRefreshDelay({ now: last, lastStateMtimeMs: 0 }), 0);
   });
 });
 
@@ -914,21 +947,6 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
     }
   });
 
-  test('buildExitRepaint repaints the last HUD frame only when the child started outside altscreen', () => {
-    const lines = ['│ header │', '  Google 5h   ██████ 100.00%', '  Google week ██████ 100.00%'];
-
-    const repaint = buildExitRepaint({ lines, cols: 80, rows: 24, alternateAtStart: false });
-    assert.ok(repaint.length > 0, 'must repaint when the child started on the normal screen');
-    assert.ok(repaint.includes('Google 5h'));
-    assert.ok(repaint.includes('Google week'), 'last HUD row must survive the altscreen teardown');
-    assert.ok(repaint.startsWith('\x1b[?25l'), 'must hide the cursor while repainting');
-    assert.ok(repaint.endsWith('\x1b[?25h'), 'must restore the cursor');
-    assert.equal(repaint.includes('\r'), false, 'must not emit CR that would push blank lines');
-
-    assert.equal(buildExitRepaint({ lines, cols: 80, rows: 24, alternateAtStart: true }), '', 'altscreen teardown already discards the frame');
-    assert.equal(buildExitRepaint({ lines: [], cols: 80, rows: 24, alternateAtStart: false }), '');
-    assert.equal(buildExitRepaint({ lines: null, cols: 80, rows: 24, alternateAtStart: false }), '');
-  });
 
 
   test('runPtyHost preserves inline normal buffer without forcing altscreen and paints relative updates', async () => {

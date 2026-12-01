@@ -21,6 +21,19 @@ const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 const DEFAULT_ESC_FLUSH_MS = 24;
 const SILENCE_THRESHOLD_MS = 100;
+// agy 空闲约 7 秒后会停止调用 statusLine（实测），此后倒计时冻结。
+// 超过此阈值由外壳接管刷新，用户一旦输入（statusLine 恢复）立即交还。
+export const IDLE_TAKEOVER_MS = 6_000;
+export const IDLE_REFRESH_MS = 5_000;
+
+/**
+ * agy 空闲（statusLine 停止写入）超过 IDLE_TAKEOVER_MS 后，倒计时会冻结。
+ * 此时返回固定轮询间隔由外壳接管；否则返回 0 表示仍按状态调度。
+ */
+export function resolveIdleRefreshDelay({ now, lastStateMtimeMs, takeoverMs = IDLE_TAKEOVER_MS, refreshMs = IDLE_REFRESH_MS }) {
+  if (!Number.isFinite(lastStateMtimeMs) || lastStateMtimeMs <= 0) return 0;
+  return now - lastStateMtimeMs >= takeoverMs ? refreshMs : 0;
+}
 const SYNC_LOCK_TIMEOUT_MS = 1000;
 const MAX_PTY_BUFFER_BYTES = 512 * 1024;
 const RESUME_PTY_BUFFER_BYTES = 256 * 1024;
@@ -376,19 +389,6 @@ export function truncateAnsiToWidth(str, maxWidth) {
   if (suffix) out += suffix;
   if (sgrOpen || out.includes('\x1b[')) out += '\x1b[0m';
   return out;
-}
-
-/**
- * 子进程退出时的 HUD 补画序列。
- * agy 被中断后常会离开备用屏并清屏，原先画在备用屏上的 HUD 会随切屏一起消失；
- * 退出前把最后渲染的 HUD 行补画到当前屏，保证交还 shell 时内容完整。
- * 返回空串表示无需补画。
- */
-export function buildExitRepaint({ lines, cols, rows, alternateAtStart }) {
-  if (alternateAtStart || !Array.isArray(lines) || lines.length === 0) return '';
-  const take = lines.slice(0, Math.max(1, rows));
-  const body = take.map((line) => `\x1b[2K${truncateAnsiToWidth(line, cols)}`).join('\n');
-  return `\x1b[?25l${body}\x1b[0m\n\x1b[?25h`;
 }
 
 function normalizeHudFingerprint(line) {
@@ -768,7 +768,6 @@ export async function runPtyHost({
   let stopped = false;
   let exited = false;
   // 启动时 agy 是否已在备用屏：用于区分「HUD 随备用屏丢失」与「本来就画在主屏」，避免退出时重复画一遍
-  const wasAlternateAtStart = terminal.buffer.active.type === 'alternate';
   let signaling = false;
   let outputFailure = false;
   let refreshInFlight = false;
@@ -783,7 +782,6 @@ export async function runPtyHost({
   let activeSlot = null;
   let mirrorBaseline = null;
   let paintedLines = null;
-  let lastRenderedLines = null;
   let childOutputSeq = 0;
   let paintedOutputSeq = 0;
 
@@ -828,6 +826,13 @@ export async function runPtyHost({
   };
 
   const scheduleByState = (now = Date.now()) => {
+    // statusLine 停写超过阈值说明 agy 进入空闲，此时由外壳按固定节奏接管刷新，
+    // 让倒计时继续走；用户一有输入，statusLine 恢复写入，此处会自动回到按状态调度。
+    const idleDelay = resolveIdleRefreshDelay({ now, lastStateMtimeMs });
+    if (idleDelay > 0) {
+      scheduleNextTick(idleDelay);
+      return;
+    }
     const quotaCache = readJsonSafe(quotaCachePath);
     const delay = computeNextRefreshDelay({
       ...latestState,
@@ -835,7 +840,9 @@ export async function runPtyHost({
       expiresAt: quotaCache?.expiresAt,
       lastRefreshed: quotaCache?.lastRefreshed,
     }, now);
-    scheduleNextTick(delay);
+    // 状态驱动的间隔最长可达 30 秒；但外壳需要更频繁地检查 agy 是否已进入空闲，
+    // 否则空闲后要等十几秒才接管刷新。这里给间隔加个上限，保证能及时接管。
+    scheduleNextTick(Math.min(delay, IDLE_REFRESH_MS));
   };
 
   const requestRefresh = async () => {
@@ -931,9 +938,12 @@ export async function runPtyHost({
           });
         }
 
+        // 接管刷新时以本轮渲染的行数为准：agy 停写状态的那一刻可能只留下 6 行，
+        // 若沿用屏幕匹配到的槽位高度，HUD 最后一行会永久缺失。
+        const paintCount = Math.max(slot.slotCount, rendered.lines.length);
         const overlay = buildOverlayWrite({
           slotStart: slot.slotStart,
-          slotCount: slot.slotCount,
+          slotCount: paintCount,
           targetLines: rendered.lines,
           currentLines,
           cursorY: screen.cursorY,
@@ -946,7 +956,6 @@ export async function runPtyHost({
         activeSlot = { slotStart: slot.slotStart, slotCount: slot.slotCount };
         mirrorBaseline = currentMirrorSlice;
         paintedLines = overlay.writtenLines;
-        if (Array.isArray(rendered.lines) && rendered.lines.length > 0) lastRenderedLines = rendered.lines;
 
         if (overlay.changed && overlay.sequence && !outputFailure) {
           stdout.write(overlay.sequence);
@@ -1148,18 +1157,6 @@ export async function runPtyHost({
 
     if (!outputFailure) {
       try {
-        const repaint = buildExitRepaint({
-          lines: lastRenderedLines,
-          cols: terminal.cols,
-          rows: terminal.rows,
-          alternateAtStart: wasAlternateAtStart,
-        });
-        if (repaint) stdout.write(repaint);
-      } catch {}
-    }
-
-    if (!outputFailure) {
-      try {
         const wasAlternate = terminal.buffer.active.type === 'alternate';
         const resetMouseAndModes = [1, 9, 1000, 1002, 1003, 1004, 1006, 2004]
           .map((m) => `\x1b[?${m}l`)
@@ -1175,6 +1172,32 @@ export async function runPtyHost({
           || terminal.modes.applicationCursorKeysMode
         ) {
           stdout.write(`${resetMouseAndModes}\x1b[0m${leaveAlt}\x1b[?7h\x1b[?25h`);
+        }
+      } catch {}
+    }
+
+    // agy 退出时会按自身预留的行数输出换行，把 HUD 推走并只留下残缺的最后一行，
+    // 且该行为无法从外部干预。交还终端前直接清掉整个 HUD 区域，避免屏幕上残留半截内容。
+    if (!outputFailure) {
+      try {
+        const b = terminal.buffer.active;
+        if (b.type !== 'alternate') {
+          // 不依赖 activeSlot（退出前它可能已被清空），直接扫描屏幕找 HUD 区域
+          const isHudRow = (text) => /(?:Google|Claude|Argon)\s+(?:5h|week|月|周)|^\s*[─-]{10,}\s*$/;
+          const rows = [];
+          for (let r = 0; r < terminal.rows; r++) {
+            const l = b.getLine(b.viewportY + r);
+            if (l && isHudRow(l.translateToString(true))) rows.push(r);
+          }
+          if (rows.length > 0) {
+            const start = rows[0];
+            // HUD 是连续块：从首行往下直到不再命中
+            let end = start;
+            while (end + 1 < terminal.rows && rows.includes(end + 1)) end += 1;
+            let body = '';
+            for (let r = start; r <= end; r++) body += `\x1b[${r + 1};1H\x1b[2K`;
+            stdout.write(`\x1b[?25l${body}\x1b[0m\x1b[${start + 1};1H\x1b[?25h`);
+          }
         }
       } catch {}
     }
