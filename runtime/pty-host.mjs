@@ -473,8 +473,12 @@ function matchCandidateAt(plain, start, refsList, { alternate, cursorY, previous
     if (strictFallback && nonEmptyRefs === 1 && MODAL_BOX_LINE_RE.test(plain[start] ?? '')) continue;
     if (blockedByForeign && matchedCount === 1 && nonEmptyRefs > 1) continue;
 
-    if (prevCount > slotCount && !blockedByForeign) {
-      slotCount = Math.min(prevCount, rows - start);
+    // 槽位高度跟随本轮渲染行数（refLines 为本轮 HUD 内容），而不是上一轮的槽位大小：
+    // - 任务结束、子代理消失导致行数变少时，槽位随之收缩，旧行不会滞留
+    // - 出现更多子代理/活动行导致行数变多时，槽位随之扩展
+    // - 末行被外来内容覆盖（Ctrl+C 后 agy 重绘底栏）时，仍覆盖末行使之恢复
+    if (refLines.length !== slotCount) {
+      slotCount = Math.min(refLines.length, rows - start);
     }
     return { slotStart: start, slotCount, matchedCount };
   }

@@ -183,6 +183,48 @@ describe('agy-quota / pickFresherQuotaWindow & mergeAgyQuotaProbe', () => {
     assert.equal(merged[0].windows.weekly.resetTime, newCycleReset);
   });
 
+  test('full windows render without a countdown because the server resetTime is a sliding now+window value', async () => {
+    const { agyQuotaExtraLines } = await import('../src/render/quota-table.ts');
+    const { mergeConfig } = await import('../src/config.ts');
+    const { stripAnsi } = await import('../src/render/ansi.ts');
+    const now = Date.parse('2026-11-19T10:00:00Z');
+    const iso = (ms) => new Date(now + ms).toISOString();
+
+    const f = {
+      config: mergeConfig({ display: { quotaStyle: 'table' } }),
+      now,
+      width: 120,
+      unicode: true,
+      sep: '  ',
+      barWidth: 6,
+      agyQuota: {
+        models: [],
+        providerQuota: {
+          google: {
+            fiveHour: { remainingFraction: 1, resetTime: iso(5 * 3600_000) },
+            weekly: { remainingFraction: 0.4263, resetTime: iso(7 * 86400_000) },
+          },
+          claude: {
+            fiveHour: { remainingFraction: 1, resetTime: iso(5 * 3600_000) },
+            weekly: { remainingFraction: 0, resetTime: iso(2 * 86400_000) },
+          },
+        },
+        unavailableReason: null,
+        tierName: null,
+        accountEmail: null,
+        updateInfo: null,
+      },
+    };
+    const out = agyQuotaExtraLines(f).map(stripAnsi).join('\n');
+
+    // 满额：不显示倒计时（各机器首次观测时刻不同会导致数值不一致）
+    assert.doesNotMatch(out, /Google 5h\s+██████\s+100\.00%\s+~/);
+    assert.doesNotMatch(out, /Claude 5h\s+██████\s+100\.00%\s+~/);
+    // 未满额：正常显示倒计时
+    assert.match(out, /Google week\s+\S+\s+42\.63%\s+~7d/);
+    assert.match(out, /Claude week\s+\S+\s+0\.00%\s+~2d/);
+  });
+
   test('pickFresherQuotaWindow & quota cache anchor earlier non-expired resetTime for full windows (>= 1) instead of sliding 5h/7d forward', () => {
     const anchoredReset = new Date(now + 3 * 60 * 60 * 1000).toISOString();
     const floatingCloudReset = new Date(now + 5 * 60 * 60 * 1000).toISOString();

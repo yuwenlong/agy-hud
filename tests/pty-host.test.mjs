@@ -139,6 +139,41 @@ describe('runtime / findHudSlots & buildOverlayWrite & closePtyHandle', () => {
     assert.equal(slot.alternate, false);
   });
 
+  test('slot height follows the current frame so it grows, shrinks, and repaints a covered last row', () => {
+    const mk = (n) =>
+      Array.from({ length: n }, (_, i) =>
+        i === 0 ? '[Gemini 3 Pro] | my-repo | agy v1.5.17' : `  row ${i}  ------- 100.00%`
+      );
+    const slotStart = 20;
+    const scene = ({ refs, onScreen, prevCount }) => {
+      const plain = new Array(40).fill('');
+      plain[17] = border;
+      plain[18] = ' > line one';
+      plain[19] = border;
+      for (let i = 0; i < onScreen.length; i++) plain[slotStart + i] = onScreen[i];
+      return findHudSlots(
+        { plain, rows: 40, cols: 80, cursorY: 19, alternate: false },
+        { snapshotLines: refs, previousSlot: { slotStart, slotCount: prevCount } },
+      );
+    };
+
+    // 任务开始：更多子代理/活动行 → 扩展
+    assert.equal(scene({ refs: mk(10), onScreen: mk(3), prevCount: 3 }).slotCount, 10);
+
+    // 稳态：完整 10 行
+    assert.equal(scene({ refs: mk(10), onScreen: mk(10), prevCount: 10 }).slotCount, 10);
+
+    // Ctrl+C 后 agy 重绘底栏盖住末行 → 槽位不得收缩，否则末行永远无法被覆写
+    const covered = mk(10);
+    covered[9] = '  Administrator  ~  15.641s  pwsh  14:39:07';
+    const sticky = scene({ refs: mk(10), onScreen: covered, prevCount: 10 });
+    assert.equal(sticky.slotStart, slotStart);
+    assert.equal(sticky.slotCount, 10, 'covered last row must stay inside the slot so it can be repainted');
+
+    // 任务结束：子代理与活动行消失 → 收缩，旧行不得滞留
+    assert.equal(scene({ refs: mk(3), onScreen: mk(10), prevCount: 10 }).slotCount, 3);
+  });
+
   test('supports stack_with_default (gap of 1 native status row below bottom border)', () => {
     const plain = new Array(24).fill('');
     plain[16] = border;

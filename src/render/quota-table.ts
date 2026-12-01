@@ -125,7 +125,9 @@ function renderQuotaItem(
   const namePart = cyan(truncateAndPad(sanitizeDisplayText(name), nameWidth, f.unicode));
   const bar = remainingQuotaBar(remainingPct, usedPct, barWidth, colors, null, f.unicode);
   const pctStr = `${remainingPct.toFixed(2)}%`.padStart(7, ' ');
-  const rawTime = formatShortReset(f, resetTime);
+  // 满额窗口服务端返回的 resetTime 是 now+窗口长度（每次刷新都滑动），不含真实倒计时；
+  // 显示它会让每台机器按各自首次观测时刻算出不同结果，因此满额时不展示倒计时
+  const rawTime = remainingFraction >= 1 ? '' : formatShortReset(f, resetTime);
   const timeStr = padTime ? rawTime.padEnd(9, ' ') : rawTime;
   return timeStr
     ? `${namePart} ${bar} ${color}${pctStr}${RESET} ${dim(timeStr)}`

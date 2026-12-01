@@ -191,7 +191,8 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
     assert.match(tableOut, /Google week\s+████░░\s+60\.63%/);
     assert.match(tableOut, /Claude 5h\s+██████\s+99\.99%/);
     assert.match(tableOut, /Claude week\s+███░░░\s+57\.00%/);
-    assert.match(tableOut, /Argon week\s+██████\s+100\.00%\s+~7d/);
+    // 满额窗口服务端的 resetTime 只是 now+窗口长度（滑动值），不展示倒计时以免各机器不一致
+    assert.match(tableOut, /Argon week\s+██████\s+100\.00%\s*$/m);
 
     const minimalArgon = stripAnsi(renderPlain(baseCtx({
       stdin: argonStdin,
@@ -726,7 +727,9 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
     assert.match(tableOut, /~59m42s/);
     assert.match(tableOut, /~6d18h30m/);
     assert.match(tableOut, /~42s/);
-    assert.match(tableOut, /~1d0h5m/);
+    // Argon 两个窗口均满额 → 无倒计时；改为校验满额行不出现在倒计时列
+    assert.match(tableOut, /Argon week\s+██████\s+100\.00%\s*$/m);
+    assert.doesNotMatch(tableOut, /Argon week\s+██████\s+100\.00%\s+~/);
 
     // Models table respects nameWidth = Math.max(8, columnWidth - 24) even at minimum columnWidth (24)
     const minModelsOut = stripAnsi(renderPlain(baseCtx({
