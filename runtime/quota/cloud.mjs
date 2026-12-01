@@ -315,6 +315,20 @@ export function parseQuotaSummary(data) {
     else continue;
 
     for (const b of buckets) {
+      if (b?.disabled === true) {
+        // disabled 桶表明该窗口当前不适用（例如周额度耗尽时 5h 窗口停用）：
+        // 保留为「100% 且无倒计时」占位，避免渲染出并不存在的重置时间
+        const bucketId = b.bucketId || '';
+        const windowRaw = b.window || b.refreshWindowLabel || '';
+        const winType = (windowRaw === 'weekly' || bucketId.includes('weekly'))
+          ? 'weekly'
+          : (windowRaw === '5h' || bucketId.includes('5h') || bucketId.includes('fiveHour')) ? 'fiveHour' : null;
+        if (winType && !result[target][winType]) {
+          result[target][winType] = { remainingFraction: 1, resetTime: null, disabled: true };
+          hasAny = true;
+        }
+        continue;
+      }
       if (!b || typeof b.resetTime !== 'string') continue;
       const ts = Date.parse(b.resetTime);
       if (!Number.isFinite(ts)) continue;
@@ -367,6 +381,63 @@ export function enrichModelsWithQuotaSummary(models, summary, now = Date.now()) 
     }
     return { ...m, windows };
   });
+}
+
+function modelProviderKey(m) {
+  if (!m || !m.id) return null;
+  if (/argon/i.test(m.id) || /argon/i.test(m.displayName || '')) return 'argon';
+  if (m.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(m.id) || /gemini/i.test(m.displayName || '')) return 'google';
+  if (
+    m.modelProvider === 'MODEL_PROVIDER_ANTHROPIC'
+    || /claude/i.test(m.id) || /claude/i.test(m.displayName || '')
+    || /gpt/i.test(m.id) || /gpt/i.test(m.displayName || '')
+  ) return 'claude';
+  return null;
+}
+
+/**
+ * provider 组级配额以模型级 quotaInfo 为准：agy 自身的 /usage 读的就是模型级窗口，
+ * 而 retrieveUserQuotaSummary / aicode 都可能返回过期快照（例如周额度已耗尽却仍报 100%）。
+ * 两者冲突时取更紧缺者，避免把已经用尽的配额显示成满额。
+ */
+export function backfillProviderQuotaFromModels(models, summary, now = Date.now()) {
+  const list = Array.isArray(models) ? models : [];
+  const out = {};
+  for (const key of ['google', 'claude', 'argon']) {
+    const fromSummary = summary?.[key] || null;
+    const fromModels = {};
+    for (const m of list) {
+      if (modelProviderKey(m) !== key) continue;
+      for (const winKey of ['fiveHour', 'weekly']) {
+        const win = m.windows?.[winKey];
+        if (!win || typeof win.remainingFraction !== 'number') continue;
+        if (win.resetTime) {
+          const ts = Date.parse(win.resetTime);
+          if (Number.isFinite(ts) && ts <= now) continue;
+        }
+        const cur = fromModels[winKey];
+        if (!cur || win.remainingFraction < cur.remainingFraction) {
+          fromModels[winKey] = { remainingFraction: win.remainingFraction, resetTime: win.resetTime ?? null };
+        }
+      }
+    }
+
+    // 服务端摘要权威优先；只有该窗口缺席（例如 Gemini 组整体撤下）时才回退到模型级真实值
+    const pick = (winKey) => fromSummary?.[winKey] || fromModels[winKey] || null;
+
+    const weekly = pick('weekly');
+    const group = {};
+    if (weekly) group.weekly = weekly;
+    if (weekly && weekly.remainingFraction <= 0) {
+      // 周额度耗尽时 5h 窗口不适用（与 agy /usage 的 disabled 文案一致）
+      group.fiveHour = { remainingFraction: 1, resetTime: null, disabled: true };
+    } else {
+      const five = pick('fiveHour');
+      if (five) group.fiveHour = five;
+    }
+    if (group.fiveHour || group.weekly) out[key] = group;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function mergeProviderQuotas(primary, secondary) {
@@ -475,9 +546,10 @@ export async function fetchQuotaFromCloud(accessToken) {
   }
   try {
     const summary = await summaryPromise;
-    if (summary) {
-      normalized = enrichModelsWithQuotaSummary(normalized, summary, Date.now());
-      normalized.providerQuota = summary;
+    const resolvedSummary = backfillProviderQuotaFromModels(normalized, summary, Date.now());
+    if (resolvedSummary) {
+      normalized = enrichModelsWithQuotaSummary(normalized, resolvedSummary, Date.now());
+      normalized.providerQuota = resolvedSummary;
     }
   } catch {}
   return normalized;

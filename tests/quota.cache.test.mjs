@@ -277,6 +277,40 @@ describe('quota / cache', () => {
       }
     });
 
+    test('backfilled provider window overwrites a stale cached 100% from a previous fetch', () => {
+      const { readCachePayload } = quotaModule;
+      const previousCache = fs.existsSync(CACHE_PATH) ? fs.readFileSync(CACHE_PATH, 'utf8') : null;
+      try {
+        fs.rmSync(CACHE_PATH, { force: true });
+        const now = Date.now();
+        const fullReset = new Date(now + 6 * 24 * 60 * 60 * 1000).toISOString();
+        const soonReset = new Date(now + 3 * 24 * 60 * 60 * 1000).toISOString();
+
+        // 旧一次刷新：服务端曾返回 google=100%
+        writeCache(
+          [{ id: 'gemini-3.5-flash-lite', remainingFraction: 1, resetTime: fullReset, windows: { weekly: { remainingFraction: 1, resetTime: fullReset, observedAt: now } } }],
+          'tok', null, null,
+          { google: { weekly: { remainingFraction: 1, resetTime: fullReset } } },
+          CACHE_PATH, now,
+        );
+
+        // 新一次刷新：google 组已从 summary 撤下，回填出的真实值 weekly=0%
+        writeCache(
+          [{ id: 'gemini-3.5-flash-lite', remainingFraction: 0, resetTime: soonReset, windows: { weekly: { remainingFraction: 0, resetTime: soonReset, observedAt: now + 60_000 } } }],
+          'tok', null, null,
+          { google: { weekly: { remainingFraction: 0, resetTime: soonReset } } },
+          CACHE_PATH, now + 60_000,
+        );
+
+        const payload = readCachePayload('tok');
+        assert.ok(payload);
+        assert.equal(payload.providerQuota.google.weekly.remainingFraction, 0, 'stale 100% must not survive a newer real 0%');
+      } finally {
+        if (previousCache === null) fs.rmSync(CACHE_PATH, { force: true });
+        else fs.writeFileSync(CACHE_PATH, previousCache);
+      }
+    });
+
     test('writeCache preserves existing provider quota when new response omits a provider', () => {
       const { readCachePayload } = quotaModule;
       const previousCache = fs.existsSync(CACHE_PATH) ? fs.readFileSync(CACHE_PATH, 'utf8') : null;

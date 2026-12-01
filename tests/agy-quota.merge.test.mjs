@@ -158,6 +158,31 @@ describe('agy-quota / pickFresherQuotaWindow & mergeAgyQuotaProbe', () => {
     assert.equal(classifyQuotaProvider('claude-sonnet-4-6', null, 'MODEL_PROVIDER_ANTHROPIC'), 'claude');
   });
 
+  test('mergeQuotaWindows adopts a recovered full window in a new cycle instead of pinning the old 0%', () => {
+    const now = Date.parse('2026-11-19T10:00:00Z');
+    const oldCycleReset = new Date(now + 60 * 60 * 1000).toISOString();
+    const newCycleReset = new Date(now + 72 * 60 * 60 * 1000).toISOString();
+
+    const prevModels = [{
+      id: 'gemini-3.5-flash-lite',
+      remainingFraction: 0,
+      resetTime: oldCycleReset,
+      window: 'weekly',
+      windows: { weekly: { remainingFraction: 0, resetTime: oldCycleReset, observedAt: now - 60_000 } },
+    }];
+    const freshModels = [{
+      id: 'gemini-3.5-flash-lite',
+      remainingFraction: 1,
+      resetTime: newCycleReset,
+      window: 'weekly',
+      windows: { weekly: { remainingFraction: 1, resetTime: newCycleReset, observedAt: now } },
+    }];
+
+    const merged = mergeQuotaWindows(freshModels, prevModels, now);
+    assert.equal(merged[0].windows.weekly.remainingFraction, 1, 'quota reset must surface as 100%');
+    assert.equal(merged[0].windows.weekly.resetTime, newCycleReset);
+  });
+
   test('pickFresherQuotaWindow & quota cache anchor earlier non-expired resetTime for full windows (>= 1) instead of sliding 5h/7d forward', () => {
     const anchoredReset = new Date(now + 3 * 60 * 60 * 1000).toISOString();
     const floatingCloudReset = new Date(now + 5 * 60 * 60 * 1000).toISOString();

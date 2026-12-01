@@ -9,6 +9,7 @@ const {
   extractTierName,
   parseQuotaSummary,
   enrichModelsWithQuotaSummary,
+  backfillProviderQuotaFromModels,
 } = quotaModule;
 
 describe('quota / cloud', () => {
@@ -206,6 +207,74 @@ describe('quota / cloud', () => {
       } finally {
         globalThis.fetch = originalFetch;
       }
+    });
+
+    test('ignores disabled buckets so they cannot pin a stale 100% window', () => {
+      const resetTime = new Date(Date.now() + 6 * 24 * 60 * 60 * 1000).toISOString();
+      const parsed = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0, resetTime },
+              { bucketId: 'gemini-5h', window: '5h', disabled: true, remainingFraction: 1 },
+            ],
+          },
+          {
+            displayName: 'Claude and GPT models',
+            buckets: [
+              { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0, resetTime },
+              { bucketId: '3p-5h', window: '5h', disabled: true, remainingFraction: 1 },
+            ],
+          },
+        ],
+      });
+      assert.equal(parsed.google.weekly.remainingFraction, 0);
+      assert.deepEqual(
+        parsed.google.fiveHour,
+        { remainingFraction: 1, resetTime: null, disabled: true },
+        'disabled 5h bucket must render as 100% without a fabricated countdown',
+      );
+      assert.deepEqual(parsed.claude.fiveHour, { remainingFraction: 1, resetTime: null, disabled: true });
+    });
+
+    test('backfills a provider group from model windows once the server stops returning it', () => {
+      const now = Date.now();
+      const weeklyReset = new Date(now + 3 * 24 * 60 * 60 * 1000).toISOString();
+      const models = [
+        {
+          id: 'gemini-3.5-flash-lite',
+          displayName: 'Gemini 3.5 Flash Lite',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0,
+          windows: { weekly: { remainingFraction: 0, resetTime: weeklyReset, observedAt: now } },
+        },
+        {
+          id: 'claude-opus-5-5-high',
+          displayName: 'Claude Opus 5.5 (High)',
+          modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+          remainingFraction: 1,
+          windows: { fiveHour: { remainingFraction: 1, resetTime: weeklyReset, observedAt: now } },
+        },
+      ];
+      // 服务端只剩 claude 组，且只有 weekly —— 不得沿用旧缓存里的 google=100%
+      const summary = { claude: { weekly: { remainingFraction: 0.5, resetTime: weeklyReset } } };
+      const resolved = backfillProviderQuotaFromModels(models, summary, now);
+
+      assert.equal(resolved.google.weekly.remainingFraction, 0, 'google must come from live model window');
+      assert.equal(resolved.google.weekly.resetTime, weeklyReset);
+      assert.equal(resolved.claude.weekly.remainingFraction, 0.5, 'authoritative summary wins when present');
+    });
+
+    test('backfill skips expired model windows', () => {
+      const now = Date.now();
+      const models = [{
+        id: 'gemini-3.5-flash-lite',
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+        remainingFraction: 0,
+        windows: { weekly: { remainingFraction: 0, resetTime: new Date(now - 60_000).toISOString(), observedAt: now } },
+      }];
+      assert.equal(backfillProviderQuotaFromModels(models, null, now), null);
     });
   });
 

@@ -103,16 +103,27 @@ export function normalizeQuotaModels(models, interestingModelIds = FALLBACK_AGEN
   return results;
 }
 
-function pickAnchoredWindow(oldWin, freshWin, now) {
+const SAME_CYCLE_SKEW_MS = 60 * 1000;
+
+/**
+ * 同一重置周期内取更低剩余额度防倒退；
+ * 两侧都满额且均未过期时锚定更早的重置时间，防止服务端滑动窗口把倒计时越推越远；
+ * 其余跨周期情形取重置时间更晚的一方——窗口耗尽后重置回满额属于新周期，不能被旧周期的 0% 压住。
+ */
+export function pickAnchoredWindow(oldWin, freshWin, now = Date.now()) {
   if (!oldWin) return freshWin;
   if (!freshWin) return oldWin;
-  if (oldWin.remainingFraction >= 1 && freshWin.remainingFraction >= 1 && oldWin.resetTime && freshWin.resetTime) {
-    const oldTs = Date.parse(oldWin.resetTime);
-    const freshTs = Date.parse(freshWin.resetTime);
-    if (Number.isFinite(oldTs) && Number.isFinite(freshTs) && oldTs > now && oldTs < freshTs) {
-      return { ...freshWin, resetTime: oldWin.resetTime };
-    }
+  const oldTs = oldWin.resetTime ? Date.parse(oldWin.resetTime) : Number.NaN;
+  const freshTs = freshWin.resetTime ? Date.parse(freshWin.resetTime) : Number.NaN;
+  const bothFinite = Number.isFinite(oldTs) && Number.isFinite(freshTs);
+  if (bothFinite && Math.abs(freshTs - oldTs) <= SAME_CYCLE_SKEW_MS) {
+    return freshWin.remainingFraction <= oldWin.remainingFraction ? freshWin : oldWin;
   }
+  if (bothFinite && oldWin.remainingFraction >= 1 && freshWin.remainingFraction >= 1 && oldTs > now && freshTs > now) {
+    return oldTs < freshTs ? { ...freshWin, resetTime: oldWin.resetTime } : freshWin;
+  }
+  if (bothFinite) return freshTs > oldTs ? freshWin : oldWin;
+  // 无重置时间的窗口（例如被服务端停用的 5h）不具备周期可比性，直接采用新值避免旧状态滞留
   return freshWin;
 }
 

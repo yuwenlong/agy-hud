@@ -55,8 +55,11 @@ function isNonExpired(win: AgyQuotaWindow | undefined, now: number): win is AgyQ
 }
 
 function pickCriticalWindow(q: AgyModelQuota, now: number): { remainingFraction: number; resetTime: string | null } {
-  const five = isNonExpired(q.windows?.fiveHour, now) ? q.windows!.fiveHour! : null;
-  const week = isNonExpired(q.windows?.weekly, now) ? q.windows!.weekly! : null;
+  // disabled 窗口表示当前不适用，不能参与「最紧缺」比较，否则会把 100% 的停用窗口误当成紧缺项
+  const live = (win: AgyQuotaWindow | undefined): AgyQuotaWindow | null =>
+    isNonExpired(win, now) && !win!.disabled ? win! : null;
+  const five = live(q.windows?.fiveHour);
+  const week = live(q.windows?.weekly);
   if (five && week) return five.remainingFraction <= week.remainingFraction ? five : week;
   if (five) return five;
   if (week) return week;

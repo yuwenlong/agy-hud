@@ -98,6 +98,8 @@ export interface AgyQuotaWindow {
   remainingFraction: number;
   resetTime: string | null;
   observedAt?: number;
+  /** 服务端明确标记该窗口当前不适用（例如周额度用尽时 5h 窗口被禁用） */
+  disabled?: boolean;
 }
 
 export interface AgyModelQuota {
