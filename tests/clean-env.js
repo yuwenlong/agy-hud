@@ -25,6 +25,7 @@ delete process.env.AGY_HUD_BYPASS;
 delete process.env.AGY_HUD_SHELL_ARGS;
 delete process.env.AGY_HUD_SHELL_MANAGED;
 delete process.env.AGY_HUD_HOST_STATE;
+delete process.env.AGY_HUD_PTY_UNICODE;
 delete process.env.AGY_BIN;
 process.env.LANG = 'en_US.UTF-8';
 process.env.TZ = 'UTC';

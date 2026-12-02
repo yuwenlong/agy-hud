@@ -7,6 +7,7 @@ export interface AgyStdinQuotaBucket {
   remaining_fraction?: number | null;
   reset_time?: string | null;
   reset_in_seconds?: number | null;
+  disabled?: boolean;
 }
 
 export interface StdinData {
@@ -151,6 +152,7 @@ export interface AgentEntry {
   description?: string;
   promptKey?: string;
   status: 'running' | 'completed';
+  agyRequestedAt?: number;
   startTime: Date;
   endTime?: Date;
   background?: boolean;

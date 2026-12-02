@@ -649,6 +649,11 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
     }, now);
     assert.equal(weekly12s, 12_030);
 
+    const exactWeekMinute = computeNextRefreshDelay({
+      stdin: { quota: { 'gemini-weekly': { remaining_fraction: 0.4, reset_time: new Date(now + 162 * 3_600_000 + 3 * 60_000).toISOString() } } },
+    }, now);
+    assert.equal(exactWeekMinute, 30, 'a floored minute changes immediately after the exact boundary');
+
     const weekly45s = computeNextRefreshDelay({
       agyQuota: {
         providerQuota: {
@@ -860,7 +865,7 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
     );
   }
 
-  test('runPtyHost strips ?9001h, mirrors output, overlays updates after 100ms silence, and restores altscreen on kill', async () => {
+  async function assertPtyHostFrames(hostLocale, statusLocale, expectedBar) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-pty-e2e-'));
     try {
       const home = path.join(tmp, 'home');
@@ -884,21 +889,20 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
       fs.mkdirSync(cfgDir, { recursive: true });
       fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({
         presets: 'minimal',
-        display: { quotaStyle: 'minimal', showMemoryUsage: false },
+        display: { quotaStyle: 'minimal', showMemoryUsage: false, usageCompact: false },
       }));
+      fs.writeFileSync(path.join(cfgDir, '..', 'agy-hud-update-status.json'), JSON.stringify({ lastCheck: now }));
 
       fs.writeFileSync(mockAgyScript, `
-        import fs from 'node:fs';
         import { execFileSync } from 'node:child_process';
-        const statePath = process.env.AGY_HUD_HOST_STATE;
         const hudOut = execFileSync(process.execPath, [${JSON.stringify(path.join(ROOT, 'hud.mjs'))}], {
           input: ${JSON.stringify(JSON.stringify(snapshotStdin))},
-          env: process.env,
+          env: { ...process.env, LC_ALL: ${JSON.stringify(statusLocale)} },
           encoding: 'utf8',
         });
-        const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
         const border = '─'.repeat(50);
-        process.stdout.write('\\x1b[?9001h\\x1b[?1049h\\x1b[H\\x1b[2J' + border + '\\r\\n > prompt\\r\\n' + border + '\\r\\n' + state.lines.join('\\r\\n') + '\\x1b[2;10H');
+        const frame = hudOut.trimEnd().replace(/\\r?\\n/g, '\\r\\n');
+        process.stdout.write('\\x1b[?9001h\\x1b[?1049h\\x1b[H\\x1b[2J' + border + '\\r\\n > prompt\\r\\n' + border + '\\r\\n' + frame + '\\x1b[2;10H');
         setTimeout(() => process.exit(0), 2500);
       `);
 
@@ -928,6 +932,9 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
           AGY_HUD_DATA_DIR: path.join(home, '.gemini', 'antigravity-cli'),
           TZ: 'UTC',
           LANG: 'en_US.UTF-8',
+          LC_ALL: hostLocale,
+          WT_SESSION: 'pty-test-session',
+          AGY_HUD_PTY_UNICODE: '0',
         },
         cwd,
         hostStatePath,
@@ -935,18 +942,29 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
         stdout: fakeStdout,
       });
 
-      assert.equal(code, 0);
       const output = chunks.join('');
+      assert.equal(code, 0, output);
       assert.equal(output.includes('\x1b[?9001h'), false, 'must strip win32-input-mode ?9001h');
       assert.ok(output.includes('\x1b[?1049h'), 'must preserve child altscreen');
       assert.ok(output.includes('\x1b[?1049l'), 'must restore altscreen when child exited without leaving ?1049l');
       assert.ok(output.includes('\x1b[4;1H\x1b[2K') || output.includes('\x1b[5;1H\x1b[2K'), 'must paint HUD overlay after silence');
       assertDecreasingSeconds(output, 46, 'must display refreshed countdown seconds during silence');
+      const plain = stripAnsiAndNbsp(output);
+      const bars = [...plain.matchAll(/([█░#-]+) 50(?:\.0+)?% \(/gu)].map(([, bar]) => bar);
+      assert.ok(bars.length >= 2, `expected quota bars in the status line and overlay: ${JSON.stringify(plain)}`);
+      assert.ok(bars.every((bar) => expectedBar.test(bar)), `expected all quota bars to match ${expectedBar}: ${JSON.stringify(bars)}`);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 });
     }
+  }
+
+  test('runPtyHost strips ?9001h, keeps Unicode across renders, and restores altscreen', async () => {
+    await assertPtyHostFrames('C.UTF-8', 'C', /^█+░+$/u);
   });
 
+  test('runPtyHost keeps ASCII across renders when its outer terminal uses the C locale', { skip: process.platform === 'win32' }, async () => {
+    await assertPtyHostFrames('C', 'C.UTF-8', /^#+-+$/);
+  });
 
 
   test('runPtyHost preserves inline normal buffer without forcing altscreen and paints relative updates', async () => {
@@ -1065,11 +1083,13 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
         encoding: 'utf8',
       });
       const preState = JSON.parse(fs.readFileSync(hostStatePath, 'utf8'));
+      const idleMtime = new Date(now - IDLE_TAKEOVER_MS - 1_000);
+      fs.utimesSync(hostStatePath, idleMtime, idleMtime);
 
       fs.writeFileSync(mockAgyScript, `
         const border = '─'.repeat(50);
         process.stdout.write('\\x1b[?1049h\\x1b[H\\x1b[2J' + border + '\\r\\n > prompt\\r\\n' + border + '\\r\\n' + ${JSON.stringify(preState.lines.join('\r\n'))} + '\\x1b[2;10H');
-        setTimeout(() => process.exit(0), 2500);
+        setTimeout(() => process.exit(0), 4800);
       `);
 
       const fakeStdin = Object.assign(new PassThrough(), { isTTY: true, isRaw: false, setRawMode: () => {} });
@@ -1093,8 +1113,11 @@ describe('hud / computeNextRefreshDelay, channel persistence & createRenderWorke
       });
 
       assert.equal(code, 0);
-      const output = chunks.join('');
-      assertDecreasingSeconds(output, 46, 'must overlay refreshed countdown from pre-existing host state');
+      const overlaySeconds = chunks
+        .filter((chunk) => chunk.startsWith('\x1b[?25l\x1b7\x1b[?7l'))
+        .flatMap((chunk) => [...stripAnsiAndNbsp(chunk).matchAll(/\((?:resets in )?(\d+)s(?:\s*[后後]重置)?\)/g)].map((match) => Number(match[1])));
+      assert.ok(overlaySeconds.some((seconds, i) => i > 0 && seconds === overlaySeconds[i - 1] - 1),
+        `idle overlays must show consecutive seconds, got ${JSON.stringify(overlaySeconds)}`);
 
       // Also verify polling fallback recovers when fs.watch returns null/misses write
       const origWatch = fs.watch;

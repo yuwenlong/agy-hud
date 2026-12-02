@@ -343,17 +343,44 @@ const STANDALONE_SUBAGENT_NOTICE_LINE_RE = new RegExp(
   'i',
 );
 
-function isPureConversationJson(content: string): string | null {
+function conversationIdFromLaunchJson(content: string, explicit: boolean): string | undefined {
   const trimmed = content.trim();
-  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return undefined;
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const id = (parsed as { conversationId?: unknown }).conversationId;
-      if (typeof id === 'string' && /^[\w-]{8,128}$/.test(id)) return id;
+      if (!explicit && Object.keys(parsed).some((key) => key !== 'conversationId' && key !== 'logAbsoluteUri')) {
+        return undefined;
+      }
+      const { conversationId, status } = parsed as { conversationId?: unknown; status?: unknown };
+      if (typeof status === 'string' && /^(?:finished|completed|stopped|exited|idle|failed|error|cancell?ed)$/i.test(status.trim())) {
+        return undefined;
+      }
+      if (typeof conversationId === 'string' && /^[\w-]{8,128}$/.test(conversationId)) return conversationId;
     }
   } catch {}
-  return null;
+  return undefined;
+}
+
+function agyZonedTime(value: unknown): Date | undefined {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    return undefined;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms) : undefined;
+}
+
+function agyLaunchReceipt(content: string): { id: string; explicit: boolean; headerTime?: Date } | undefined {
+  const trimmed = content.trim();
+  const header = /^Created At:[ \t]*([^\r\n]+)\r?\n/.exec(trimmed);
+  const body = trimmed.slice(header?.[0].length ?? 0).trimStart();
+  const prefix = /^(?:Created the following subagent:\s*|Launched subagent\s+(?=conversationId\b))/i.exec(body);
+  const payload = prefix
+    ? body.slice(prefix[0].length).replace(/\r?\n[ \t]*Subagent is running in the background\.$/i, '')
+    : body;
+  const id = conversationIdFromLaunchJson(payload, prefix !== null) ??
+    (prefix ? /^"?conversationId"?[ \t]*[:=][ \t]*["']?([\w-]{8,128})(?=$|[\s"'])/i.exec(payload)?.[1] : undefined);
+  return id ? { id, explicit: prefix !== null, headerTime: agyZonedTime(header?.[1].trim()) } : undefined;
 }
 
 function isStructuredGenericNotice(content: string): boolean {
@@ -394,6 +421,7 @@ class Parser {
   private lastIdlessUsage: string | undefined;
   private lastStepTimeMs: number | null = null;
   private pendingAgyToolIds: string[] = [];
+  private agyLaunchReceipts = new Map<string, string>();
   private agyToolSeq = 0;
   private lastTodoFilePath: string | undefined;
   private lastTodoSource: 'markdown' | 'tool' | undefined;
@@ -568,9 +596,11 @@ class Parser {
     }
 
     if (Array.isArray(entry.tool_calls)) {
+      const agyRequestedAt = (agyZonedTime(entry.created_at) ?? agyZonedTime(entry.timestamp))?.getTime();
       for (const tc of entry.tool_calls) {
         if (!tc?.name) continue;
         const callId = `agy-tc-${++this.agyToolSeq}`;
+        this.pendingAgyToolIds.push(callId);
         const args = tc.args ?? {};
         if (tc.name === 'read_file') {
           const p = unquoteAgyArg(args.Path ?? args.TargetFile ?? args.path ?? args.file_path);
@@ -607,6 +637,7 @@ class Parser {
             description: unquoteAgyArg(args.Role),
             ...(promptKey ? { promptKey } : {}),
             status: 'running',
+            agyRequestedAt,
             startTime: at ?? new Date(),
             background: true,
           });
@@ -622,6 +653,7 @@ class Parser {
             description: unquoteAgyArg(args.brief),
             ...(promptKey ? { promptKey } : {}),
             status: 'running',
+            agyRequestedAt,
             startTime: at ?? new Date(),
             background: true,
           });
@@ -648,8 +680,8 @@ class Parser {
             status: 'running',
             startTime: at ?? new Date(),
           });
-          this.pendingAgyToolIds.push(callId);
           if (cap(this.tools, TOOLS_TRACKED)) {
+            this.pendingAgyToolIds = this.pendingAgyToolIds.filter((id) => this.tools.has(id) || this.agents.has(id));
             for (const key of this.reopenedByTool.keys()) if (!this.tools.has(key)) this.reopenedByTool.delete(key);
           }
         }
@@ -664,31 +696,50 @@ class Parser {
       return;
     }
 
+    const pending = this.pendingAgyToolIds;
     const fileOrCmd = FILE_OR_CMD_OUTPUT_RE.test(content);
-    const unlinkedRunning = [...this.agents.values()].find((a) => a.status === 'running' && !a.agentId);
-    const pureLaunchId = !fileOrCmd ? isPureConversationJson(content) : null;
-    const isSubagentLaunch =
-      Boolean(unlinkedRunning) &&
-      !fileOrCmd &&
-      (pureLaunchId !== null ||
-        /(?:^|\n)[ \t]*(?:Created the following subagent:|Launched subagent\s+conversationId\b)/i.test(content)) &&
-      !content.includes('finished');
-    if (isSubagentLaunch) {
-      const launchedId =
-        pureLaunchId ?? /"?conversationId"?\s*[:=]\s*["']?([\w-]{8,128})/i.exec(content)?.[1];
-      if (launchedId && unlinkedRunning) {
-        unlinkedRunning.agentId = launchedId;
-        this.agentIdToToolUseId.set(launchedId, unlinkedRunning.id);
+    if (!fileOrCmd && (entry.status === undefined || entry.status === 'DONE')) {
+      const receipt = agyLaunchReceipt(content);
+      if (receipt) {
+        // A bare legacy result needs the call order to distinguish it from ordinary JSON output.
+        const index = receipt.explicit ? pending.findIndex((id) => this.agents.has(id)) : 0;
+        const agent = this.agents.get(pending[index]);
+        const launchedAt = agyZonedTime(entry.created_at) ?? agyZonedTime(entry.timestamp) ?? receipt.headerTime;
+        const receiptKey = typeof entry.step_index === 'number' ? `step:${entry.step_index}` : launchedAt ? `time:${launchedAt.getTime()}` : '';
+        const previous = this.agyLaunchReceipts.get(receipt.id);
+        const known = previous !== undefined || this.agentIdToToolUseId.has(receipt.id);
+        const duplicate = receiptKey ? receiptKey === previous : this.tools.get(pending[0])?.name === 'send_message';
+        if (known && (receipt.explicit || agent || duplicate)) return;
+        if (agent) {
+          pending.splice(index, 1);
+          agent.agentId = receipt.id;
+          this.agentIdToToolUseId.set(receipt.id, agent.id);
+          this.agyLaunchReceipts.set(receipt.id, receiptKey);
+          cap(this.agyLaunchReceipts, TOOLS_TRACKED);
+          if (launchedAt && (agent.agyRequestedAt === undefined || launchedAt.getTime() >= agent.agyRequestedAt)) {
+            agent.startTime = launchedAt;
+          }
+          return;
+        }
       }
+    }
+
+    const isErr = entry.status === 'ERROR';
+    const canceled = entry.status === 'CANCELED';
+    if (!fileOrCmd && (isErr || canceled) && this.agents.has(pending[0])) {
+      this.agents.delete(pending.shift()!);
       return;
     }
 
-    const nextId = this.pendingAgyToolIds.shift();
+    const nextTool = pending.findIndex((id) => this.tools.has(id));
+    const nextId = nextTool >= 0 ? pending.splice(nextTool, 1)[0] : undefined;
     if (nextId) {
+      const tool = this.tools.get(nextId);
+      const failed = isErr || (canceled && tool?.name === 'send_message');
       const reopened = this.reopenedByTool.get(nextId);
       if (reopened) {
         this.reopenedByTool.delete(nextId);
-        if (entry.status === 'ERROR') {
+        if (failed) {
           const targetAgent = this.agents.get(reopened.agentCallId);
           if (targetAgent && targetAgent.status === 'running') {
             targetAgent.status = 'completed';
@@ -696,10 +747,8 @@ class Parser {
           }
         }
       }
-      const tool = this.tools.get(nextId);
       if (tool) {
-        const isErr = entry.status === 'ERROR';
-        tool.status = isErr ? 'error' : 'completed';
+        tool.status = failed ? 'error' : 'completed';
         tool.endTime = at ?? new Date();
         const srv = mcpServer(tool.name);
         if (srv && isErr) {
@@ -711,12 +760,11 @@ class Parser {
       }
     }
     if (!fileOrCmd && !nextId && content.includes('conversation://') && entryTimeMs !== null) {
-      for (const agent of this.agents.values()) {
-        if (agent.status === 'running' && !agent.agentId) {
-          agent.status = 'completed';
-          agent.endTime = at ?? new Date();
-          break;
-        }
+      const index = pending.findIndex((id) => this.agents.has(id));
+      if (index >= 0) {
+        const agent = this.agents.get(pending.splice(index, 1)[0])!;
+        agent.status = 'completed';
+        agent.endTime = at ?? new Date();
       }
     }
   }
@@ -1140,6 +1188,7 @@ class Parser {
       lastIdlessUsage: this.lastIdlessUsage,
       lastStepTimeMs: this.lastStepTimeMs,
       pendingAgyToolIds: this.pendingAgyToolIds,
+      agyLaunchReceipts: [...this.agyLaunchReceipts],
       agyToolSeq: this.agyToolSeq,
       lastTodoFilePath: this.lastTodoFilePath,
       lastTodoSource: this.lastTodoSource,
@@ -1176,6 +1225,7 @@ class Parser {
     parser.lastIdlessUsage = s.lastIdlessUsage;
     parser.lastStepTimeMs = s.lastStepTimeMs ?? null;
     parser.pendingAgyToolIds = s.pendingAgyToolIds ?? [];
+    parser.agyLaunchReceipts = new Map(s.agyLaunchReceipts);
     parser.agyToolSeq = s.agyToolSeq ?? 0;
     parser.lastTodoFilePath = s.lastTodoFilePath;
     parser.lastTodoSource = s.lastTodoSource;
@@ -1233,12 +1283,14 @@ function maxUsage(a: SessionTokenUsage, b: SessionTokenUsage): SessionTokenUsage
 
 export interface Cursor {
   version: string;
+  parserVersion: number;
   ino: number;
   offset: number;
   state: SavedState;
 }
 
 const CURSORS_KEPT = 32;
+const CURSOR_PARSER_VERSION = 3;
 const STALE_TMP_AGE_MS = 60 * 1000;
 const CHUNK_BYTES = 1 << 20;
 const CHECKPOINT_BYTES = 32 << 20;
@@ -1269,7 +1321,7 @@ function readCursor(file: string): Cursor | null {
     return null;
   }
   if (typeof cursor !== 'object' || cursor === null) return null;
-  if (cursor.version !== getHudVersion() || typeof cursor.ino !== 'number') return null;
+  if (cursor.version !== getHudVersion() || cursor.parserVersion !== CURSOR_PARSER_VERSION || typeof cursor.ino !== 'number') return null;
   if (typeof cursor.offset !== 'number' || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0) return null;
   return cursor as Cursor;
 }
@@ -1419,7 +1471,7 @@ export async function parseTranscript(
     const stat = await file.stat();
     const cursorFile = cursorPath(dataDir, transcriptPath);
     const save = (parser: Parser, offset: number): void =>
-      writeCursor(cursorFile, { version: getHudVersion(), ino: stat.ino, offset, state: parser.save() });
+      writeCursor(cursorFile, { version: getHudVersion(), parserVersion: CURSOR_PARSER_VERSION, ino: stat.ino, offset, state: parser.save() });
     const cursor = readCursor(cursorFile);
     if (cursor && (await resumes(file, stat, cursor))) {
       try {

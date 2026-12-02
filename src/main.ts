@@ -80,6 +80,7 @@ export async function renderStdin(
   ask: Ask,
   now = Date.now(),
   explicitCols?: number | null,
+  stdinObservedAt = now,
 ): Promise<{ lines: string[]; snapshot: ReturnType<typeof externalUsageSnapshot>; failed: boolean }> {
   const loaded = loadConfigFiles(paths);
   const config = loaded.config;
@@ -121,7 +122,7 @@ export async function renderStdin(
     : 0;
 
   const rawQuota = (probeAnswers['agy.quota'] as AgyQuotaProbe | null | undefined) ?? null;
-  const agyQuota = mergeAgyQuotaProbe(rawQuota, stdin, now);
+  const agyQuota = mergeAgyQuotaProbe(rawQuota, stdin, now, stdinObservedAt);
 
   const externalUsage = config.display.externalUsagePath
     ? getUsageFromExternalSnapshot(probeAnswers['usage.read'], config, now)
@@ -203,7 +204,7 @@ async function handleRequest(msg: InitMessage, ask: Ask): Promise<ReplyMessage> 
   if (!msg.stdin) {
     return { lines: [] };
   }
-  return renderStdin(msg.stdin, msg.paths, ask, msg.now, msg.cols);
+  return renderStdin(msg.stdin, msg.paths, ask, msg.now, msg.cols, msg.stdinObservedAt);
 }
 
 async function replyRequest(req: InitMessage, ask: Ask, reply: (msg: ReplyMessage) => void): Promise<void> {

@@ -20,7 +20,7 @@ function formatDuration(ms: number): string {
     const secs = totalSecs % 60;
     return `${mins}m ${secs}s`;
   }
-  const totalMins = totalSecs === 3600 ? 60 : Math.ceil(ms / 60000);
+  const totalMins = totalSecs === 3600 ? 60 : Math.floor(ms / 60_000);
   const hours = Math.floor(totalMins / 60);
   const mins = totalMins % 60;
   if (hours < 24) {

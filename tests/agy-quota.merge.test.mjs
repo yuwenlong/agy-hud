@@ -225,6 +225,313 @@ describe('agy-quota / pickFresherQuotaWindow & mergeAgyQuotaProbe', () => {
     assert.match(out, /Claude week\s+\S+\s+0\.00%\s+~2d/);
   });
 
+  test('renders native Google quota and countdowns alongside full Claude quota despite a full cloud cache', async () => {
+    const { agyQuotaExtraLines } = await import('../src/render/quota-table.ts');
+    const { mergeConfig } = await import('../src/config.ts');
+    const { stripAnsi } = await import('../src/render/ansi.ts');
+    const cachedFull = {
+      fiveHour: { remainingFraction: 1, resetTime: '2026-11-19T15:00:00Z' },
+      weekly: { remainingFraction: 1, resetTime: '2026-11-26T10:00:00Z' },
+    };
+    const cachedClaude = {
+      fiveHour: { remainingFraction: 0, resetTime: fiveHourReset },
+      weekly: { remainingFraction: 0, resetTime: weeklyReset },
+    };
+    const probe = {
+      models: [
+        { id: 'gemini-3-flash-agent', ...cachedFull.fiveHour, windows: cachedFull },
+        { id: 'claude-sonnet-4-6', ...cachedClaude.fiveHour, windows: cachedClaude },
+      ],
+      providerQuota: { google: cachedFull, claude: cachedClaude },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const stdin = {
+      model: { id: 'gemini-3-flash-agent' },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.8379, reset_time: '2026-11-19T11:17:00Z', reset_in_seconds: 4620 },
+        'gemini-weekly': { remaining_fraction: 0.9541, reset_time: '2026-11-25T11:19:00Z', reset_in_seconds: 523140 },
+        '3p-5h': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0 },
+        '3p-weekly': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0 },
+      },
+    };
+    const merged = mergeAgyQuotaProbe(probe, stdin, now);
+    const out = agyQuotaExtraLines({
+      config: mergeConfig({ display: { quotaStyle: 'table' } }),
+      now,
+      width: 120,
+      unicode: true,
+      agyQuota: merged,
+    }).map(stripAnsi).join('\n');
+
+    assert.match(out, /Google 5h\s+\S+\s+83\.79%\s+~1h17m\s+│\s+Claude 5h\s+\S+\s+100\.00%$/m);
+    assert.match(out, /Google week\s+\S+\s+95\.41%\s+~6d1h19m\s+│\s+Claude week\s+\S+\s+100\.00%$/m);
+    assert.equal(merged.models[0].windows.fiveHour.remainingFraction, 0.8379);
+    assert.equal(merged.models[0].windows.weekly.remainingFraction, 0.9541);
+    assert.equal(merged.models[1].remainingFraction, 1);
+    assert.equal(merged.models[1].resetTime, null);
+    const usage = agyQuotaToUsageData(merged, stdin, now);
+    assert.equal(usage.fiveHourResetAt.toISOString(), '2026-11-19T11:17:00.000Z');
+    assert.equal(usage.sevenDayResetAt.toISOString(), '2026-11-25T11:19:00.000Z');
+    const repeated = mergeAgyQuotaProbe(probe, stdin, now + 4620_000);
+    assert.deepEqual(repeated.providerQuota.google.fiveHour, cachedFull.fiveHour);
+    assert.equal(repeated.providerQuota.google.weekly.remainingFraction, 0.9541);
+  });
+
+  test('retains a disabled native window and falls back to cloud for an absent native window', () => {
+    const fiveHour = { remainingFraction: 0, resetTime: fiveHourReset };
+    const weekly = { remainingFraction: 0.4, resetTime: weeklyReset };
+    const probe = {
+      models: [],
+      providerQuota: { claude: { fiveHour, weekly } },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const merged = mergeAgyQuotaProbe(probe, {
+      quota: {
+        '3p-5h': {
+          remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0, disabled: true,
+        },
+      },
+    }, now);
+    assert.deepEqual(merged.providerQuota.claude.fiveHour, { remainingFraction: 1, resetTime: null, disabled: true, observedAt: now });
+    assert.deepEqual(merged.providerQuota.claude.weekly, weekly);
+  });
+
+  test('new observed cloud usage supersedes an older replayed full or disabled native bucket', () => {
+    const later = now + 5 * 60_000;
+    const fiveHour = { remainingFraction: 0.42, resetTime: fiveHourReset, observedAt: later };
+    const weekly = { remainingFraction: 0.24, resetTime: weeklyReset, observedAt: later };
+    const probe = {
+      models: [{ id: 'claude-sonnet-4-6', ...weekly, windows: { fiveHour, weekly } }],
+      providerQuota: { claude: { fiveHour, weekly } },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const stdin = {
+      quota: {
+        '3p-5h': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', disabled: true },
+        '3p-weekly': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+      },
+    };
+
+    const replayed = mergeAgyQuotaProbe(probe, stdin, later + 1, now);
+    assert.deepEqual(replayed.providerQuota.claude, { fiveHour, weekly });
+    assert.deepEqual(replayed.models[0].windows, { fiveHour, weekly });
+    assert.equal(replayed.models[0].remainingFraction, 0.24);
+
+    const fresh = mergeAgyQuotaProbe(probe, stdin, later + 1);
+    assert.equal(fresh.providerQuota.claude.fiveHour.disabled, true);
+    assert.equal(fresh.providerQuota.claude.weekly.resetTime, null);
+    assert.equal(fresh.models[0].windows.weekly.observedAt, later + 1);
+
+    const legacy = mergeAgyQuotaProbe({
+      ...probe,
+      models: [],
+      lastRefreshed: later,
+      providerQuota: { claude: { weekly: { remainingFraction: 0.24, resetTime: weeklyReset } } },
+    }, stdin, later + 1, now);
+    assert.equal(legacy.providerQuota.claude.weekly.remainingFraction, 1);
+    assert.equal(legacy.providerQuota.claude.weekly.observedAt, now);
+  });
+
+  test('new cloud disablement supersedes an old native active timer', () => {
+    const later = now + 5 * 60_000;
+    const fiveHour = { remainingFraction: 1, resetTime: null, disabled: true, observedAt: later };
+    const weekly = { remainingFraction: 0, resetTime: weeklyReset, observedAt: later };
+    const probe = {
+      models: [{ id: 'gemini-3-pro', ...weekly, windows: { fiveHour, weekly } }],
+      providerQuota: { google: { fiveHour, weekly } },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const stdin = {
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.84, reset_time: fiveHourReset },
+        'gemini-weekly': { remaining_fraction: 0.05, reset_time: weeklyReset },
+      },
+    };
+
+    const replayed = mergeAgyQuotaProbe(probe, stdin, later, now);
+    assert.deepEqual(replayed.providerQuota.google, { fiveHour, weekly });
+    assert.deepEqual(replayed.models[0].windows, { fiveHour, weekly });
+
+    const fresh = mergeAgyQuotaProbe(probe, stdin, later + 1);
+    assert.equal(fresh.providerQuota.google.fiveHour.remainingFraction, 0.84);
+    assert.equal(fresh.providerQuota.google.fiveHour.resetTime, fiveHourReset);
+  });
+
+  test('legacy provider quota borrows observation time only from the same model bucket state', () => {
+    const later = now + 5 * 60_000;
+    const fiveHour = { remainingFraction: 0.24, resetTime: fiveHourReset };
+    const modelWindow = { ...fiveHour, observedAt: later };
+    const probe = {
+      models: [{ id: 'gemini-3-pro', ...fiveHour, windows: { fiveHour: modelWindow } }],
+      providerQuota: { google: { fiveHour } },
+      lastRefreshed: later,
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const stdin = {
+      model: { id: 'gemini-3-pro' },
+      quota: { 'gemini-5h': { remaining_fraction: 1, reset_in_seconds: 0 } },
+    };
+
+    const replayed = mergeAgyQuotaProbe(probe, stdin, later + 1, now);
+    assert.deepEqual(replayed.providerQuota.google.fiveHour, modelWindow);
+    assert.equal(agyQuotaToUsageData(replayed, stdin, later + 1).fiveHour, 76);
+
+    for (const different of [
+      { remainingFraction: 0.25 },
+      { resetTime: '2026-11-19T14:00:01Z' },
+      { disabled: true },
+    ]) {
+      const unmatched = mergeAgyQuotaProbe({
+        ...probe,
+        models: [{ ...probe.models[0], windows: { fiveHour: { ...modelWindow, ...different } } }],
+      }, stdin, later + 1, now);
+      assert.equal(unmatched.providerQuota.google.fiveHour.remainingFraction, 1);
+      assert.equal(unmatched.providerQuota.google.fiveHour.observedAt, now);
+    }
+  });
+
+  test('relative-only zero confirms full quota while expired or negative relative timers stay invalid', () => {
+    const used = { remainingFraction: 0.35, resetTime: fiveHourReset, observedAt: now - 1000 };
+    const probe = {
+      models: [],
+      providerQuota: { google: { fiveHour: used } },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const stdin = { quota: { 'gemini-5h': { remaining_fraction: 1, reset_in_seconds: 0 } } };
+    assert.deepEqual(mergeAgyQuotaProbe(probe, stdin, now).providerQuota.google.fiveHour, {
+      remainingFraction: 1, resetTime: null, disabled: false, observedAt: now,
+    });
+
+    assert.equal(parseAgyStdinQuota({
+      'gemini-5h': { remaining_fraction: 1, reset_in_seconds: -1 },
+      'gemini-weekly': { remaining_fraction: 0, reset_in_seconds: 0 },
+      '3p-5h': { remaining_fraction: 0.5, reset_in_seconds: 2 },
+    }, now + 2_000, now), null);
+  });
+
+  test('merges a native bucket against its live text model when the cloud provider bucket is missing', async () => {
+    const { agyQuotaExtraLines } = await import('../src/render/quota-table.ts');
+    const { mergeConfig } = await import('../src/config.ts');
+    const { stripAnsi } = await import('../src/render/ansi.ts');
+    const weekly = { remainingFraction: 0.65, resetTime: weeklyReset };
+    const fiveHour = (remainingFraction) => ({ remainingFraction, resetTime: fiveHourReset });
+    const probe = {
+      models: [
+        { id: 'gemini-3-pro', remainingFraction: 0.2, windows: { fiveHour: fiveHour(0.2) } },
+        { id: 'gemini-3-pro-image', remainingFraction: 0.01, windows: { fiveHour: fiveHour(0.01) } },
+        { id: 'claude-sonnet-4-6', remainingFraction: 0.04, windows: { fiveHour: fiveHour(0.04) } },
+        { id: 'gemini-3-flash', remainingFraction: 0.02, windows: { weekly: { ...weekly, remainingFraction: 0.02 } } },
+      ],
+      providerQuota: { google: { weekly } },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const stdin = {
+      model: { id: 'gemini-3-pro' },
+      quota: { 'gemini-5h': { remaining_fraction: 0.8, reset_time: fiveHourReset } },
+    };
+    const merged = mergeAgyQuotaProbe(probe, stdin, now);
+    const out = agyQuotaExtraLines({
+      config: mergeConfig({ display: { quotaStyle: 'table' } }), now, width: 76, unicode: true, agyQuota: merged,
+    }).map(stripAnsi).join('\n');
+    assert.match(out, /Google 5h\s+\S+\s+20\.00%\s+~4h/);
+    assert.equal(merged.models[0].windows.fiveHour.remainingFraction, 0.2);
+    assert.equal(agyQuotaToUsageData(merged, stdin, now).fiveHour, 80);
+    assert.equal(merged.providerQuota.google.weekly, weekly);
+  });
+
+  test('provider table keeps a legacy weekly window in its labeled column close to reset', async () => {
+    const { agyQuotaExtraLines } = await import('../src/render/quota-table.ts');
+    const { mergeConfig } = await import('../src/config.ts');
+    const { stripAnsi } = await import('../src/render/ansi.ts');
+    const agyQuota = {
+      models: [{ id: 'gemini-3-pro', remainingFraction: 0.28, resetTime: '2026-11-19T11:00:00Z', window: 'weekly' }],
+      providerQuota: null,
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const out = agyQuotaExtraLines({
+      config: mergeConfig({ display: { quotaStyle: 'table' } }), now, width: 76, unicode: true, agyQuota,
+    }).map(stripAnsi).join('\n');
+    assert.match(out, /Google week\s+\S+\s+28\.00%\s+~1h/);
+    assert.match(out, /Google 5h\s+--\s+│/);
+  });
+
+  test('provider table rounds the native remaining fractions to match agy usage', async () => {
+    const { agyQuotaExtraLines } = await import('../src/render/quota-table.ts');
+    const { mergeConfig } = await import('../src/config.ts');
+    const { stripAnsi } = await import('../src/render/ansi.ts');
+    const merged = mergeAgyQuotaProbe(null, {
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.5979885, reset_time: fiveHourReset },
+        'gemini-weekly': { remaining_fraction: 0.8940946, reset_time: weeklyReset },
+      },
+    }, now);
+    const out = agyQuotaExtraLines({
+      config: mergeConfig({ display: { quotaStyle: 'table' } }),
+      now,
+      width: 76,
+      unicode: true,
+      agyQuota: merged,
+    }).map(stripAnsi).join('\n');
+    assert.match(out, /Google 5h\s+\S+\s+59\.80%\s+~4h/);
+    assert.match(out, /Google week\s+\S+\s+89\.41%\s+~5d/);
+  });
+
+  test('provider table replaces missing quota as data arrives and preserves known expired windows', async () => {
+    const { agyQuotaExtraLines } = await import('../src/render/quota-table.ts');
+    const { mergeConfig } = await import('../src/config.ts');
+    const { stripAnsi, textWidth } = await import('../src/render/ansi.ts');
+    const imageOnlyProbe = {
+      models: [{ id: 'gemini-3-pro-image', remainingFraction: 1 }],
+      providerQuota: null,
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    };
+    const config = mergeConfig({ display: { quotaStyle: 'table' } });
+    const rows = (agyQuota) => agyQuotaExtraLines({ config, now, width: 76, unicode: true, agyQuota }).slice(1).map(stripAnsi);
+    const startup = rows(mergeAgyQuotaProbe(imageOnlyProbe, {}, now));
+    assert.match(startup[0], /^\s*Google 5h\s+--\s+│\s+Claude 5h\s+--$/);
+    assert.match(startup[1], /^\s*Google week\s+--\s+│\s+Claude week\s+--$/);
+
+    const partialProbe = {
+      ...imageOnlyProbe,
+      providerQuota: { claude: { weekly: { remainingFraction: 0, resetTime: '2026-11-19T09:59:00Z' } } },
+    };
+    const available = rows(mergeAgyQuotaProbe(partialProbe, {
+      quota: { 'gemini-weekly': { remaining_fraction: 0.75, reset_time: weeklyReset } },
+    }, now));
+    assert.match(available[0], /^\s*Google 5h\s+--\s+│\s+Claude 5h\s+--$/);
+    assert.match(available[1], /^\s*Google week\s+\S+\s+75\.00%\s+~5d\s+│\s+Claude week\s+\S+\s+100\.00%$/);
+    const allRows = [...startup, ...available];
+    assert.ok(allRows.every((row) => textWidth(row) <= 76));
+    assert.equal(new Set(allRows.map((row) => row.indexOf('│'))).size, 1);
+  });
+
   test('pickFresherQuotaWindow & quota cache anchor earlier non-expired resetTime for full windows (>= 1) instead of sliding 5h/7d forward', () => {
     const anchoredReset = new Date(now + 3 * 60 * 60 * 1000).toISOString();
     const floatingCloudReset = new Date(now + 5 * 60 * 60 * 1000).toISOString();

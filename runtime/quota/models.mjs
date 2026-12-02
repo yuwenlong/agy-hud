@@ -66,17 +66,40 @@ export function classifyQuotaWindow(resetTime, now = Date.now()) {
   return ms < FIVE_HOUR_WINDOW_THRESHOLD_MS ? 'fiveHour' : 'weekly';
 }
 
+export function isQuotaImageModel(model) {
+  return /image/i.test(`${model?.id || ''} ${model?.displayName || ''}`);
+}
+
+export function modelProviderKey(model) {
+  if (!model?.id) return null;
+  const name = `${model.id} ${model.displayName || ''}`;
+  if (/argon/i.test(name)) return 'argon';
+  if (model.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(name)) return 'google';
+  if (model.modelProvider === 'MODEL_PROVIDER_ANTHROPIC' || /claude|gpt/i.test(name)) return 'claude';
+  return null;
+}
+
 export function isObservationExpired(observation, now = Date.now()) {
   if (!observation || !observation.resetTime) return false;
   const t = new Date(observation.resetTime).getTime();
   return Number.isFinite(t) && t <= now;
 }
 
-export function pruneExpiredWindows(windows, now = Date.now()) {
+export function isWeeklyDisablement(windows) {
+  const fiveHour = windows?.fiveHour;
+  const weekly = windows?.weekly;
+  return fiveHour?.disabled === true && fiveHour.remainingFraction === 1 && !fiveHour.resetTime &&
+    weekly?.remainingFraction === 0 && Number.isFinite(Date.parse(weekly.resetTime)) && fiveHour.observedAt === weekly.observedAt;
+}
+
+export function pruneExpiredWindows(windows, now = Date.now(), freshWeekly) {
   if (!windows) return {};
+  const { fiveHour, weekly } = windows;
+  const weekRecovered = freshWeekly?.remainingFraction > 0 && freshWeekly.disabled !== true && !isObservationExpired(freshWeekly, now);
+  const weeklyDisablementEnded = isWeeklyDisablement(windows) && (weekRecovered || isObservationExpired(weekly, now));
   const out = {};
-  if (windows.fiveHour && !isObservationExpired(windows.fiveHour, now)) out.fiveHour = windows.fiveHour;
-  if (windows.weekly && !isObservationExpired(windows.weekly, now)) out.weekly = windows.weekly;
+  if (fiveHour && typeof fiveHour === 'object' && !isObservationExpired(fiveHour, now) && !weeklyDisablementEnded) out.fiveHour = fiveHour;
+  if (weekly && typeof weekly === 'object' && !isObservationExpired(weekly, now)) out.weekly = weekly;
   return out;
 }
 
@@ -138,8 +161,8 @@ export function mergeQuotaWindows(fresh, previous, now = Date.now()) {
     if (!q || !q.id) continue;
     freshIds.add(q.id);
     const prev = prevById.get(q.id);
-    const prevWindows = prev ? pruneExpiredWindows(prev.windows, now) : {};
     const freshWindows = q.windows || {};
+    const prevWindows = pruneExpiredWindows(prev?.windows, now, freshWindows.weekly);
     const merged = { ...prevWindows, ...freshWindows };
     for (const winKey of ['fiveHour', 'weekly']) {
       if (prevWindows[winKey] && freshWindows[winKey]) {

@@ -25,7 +25,9 @@ function formatWindow(f: Frame, layout: Layout, w: UsageWindow, align: LabelAlig
   const timeFormat = display?.timeFormat ?? 'relative';
   const decimals = display?.usageDecimals === true;
   const percent = formatQuotaPercent(w.percent, colors, display?.usageValue ?? 'percent', w.pace, w.exactRemaining ?? null, decimals, f.unicode);
-  const reset = formatWindowTime(w.resetAt, w.windowMs, timeFormat, wallClock(display), f.now);
+  // Only Antigravity sets the exact remaining value, and its full buckets can carry a sliding reset.
+  const resetAt = w.exactRemaining === 100 ? null : w.resetAt;
+  const reset = formatWindowTime(resetAt, w.windowMs, timeFormat, wallClock(display), f.now);
 
   if (display?.usageCompact) {
     return reset

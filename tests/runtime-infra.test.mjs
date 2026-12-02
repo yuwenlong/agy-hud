@@ -85,14 +85,36 @@ describe('runtime / paths', () => {
 });
 
 describe('runtime / encoding', () => {
-  test('honors env overrides, Windows codepage, Linux LANG, and macOS defaults', () => {
-    assert.equal(detectUnicodeSupport({ env: { AGY_HUD_FORCE_ASCII: '1' }, platform: 'darwin' }), false);
-    assert.equal(detectUnicodeSupport({ env: { AGY_HUD_FORCE_UNICODE: '1' }, platform: 'win32', readCodepage: () => '936' }), true);
+  test('honors explicit glyph overrides before terminal detection', () => {
+    assert.equal(detectUnicodeSupport({
+      env: { AGY_HUD_FORCE_ASCII: '1', AGY_HUD_PTY_UNICODE: '1' },
+      platform: 'darwin',
+    }), false);
+    assert.equal(detectUnicodeSupport({
+      env: { AGY_HUD_FORCE_UNICODE: '1', AGY_HUD_PTY_UNICODE: '0' },
+      platform: 'win32',
+      readCodepage: () => '936',
+    }), true);
+    assert.equal(detectUnicodeSupport({
+      env: { AGY_HUD_FORCE_ASCII: '1', AGY_HUD_FORCE_UNICODE: '1', WT_SESSION: 'abc' },
+      platform: 'win32',
+    }), false);
+  });
+
+  test('uses Unicode in Windows Terminal and retains the codepage fallback elsewhere', () => {
     assert.equal(detectUnicodeSupport({ env: {}, platform: 'win32', readCodepage: () => '936' }), false);
-    assert.equal(detectUnicodeSupport({ env: { WT_SESSION: 'abc' }, platform: 'win32', readCodepage: () => '936' }), false);
+    assert.equal(detectUnicodeSupport({ env: { WT_SESSION: 'abc' }, platform: 'win32', readCodepage: () => '936' }), true);
     assert.equal(detectUnicodeSupport({ env: {}, platform: 'win32', readCodepage: () => '65001' }), true);
+    assert.equal(detectUnicodeSupport({ env: { WT_SESSION: '' }, platform: 'win32', readCodepage: () => '' }), false);
+  });
+
+  test('honors Unix locale precedence, including in WSL', () => {
     assert.equal(detectUnicodeSupport({ env: { LANG: 'en_US.UTF-8' }, platform: 'linux' }), true);
     assert.equal(detectUnicodeSupport({ env: { LANG: 'POSIX' }, platform: 'linux' }), false);
+    assert.equal(detectUnicodeSupport({
+      env: { LC_ALL: 'C', LC_CTYPE: 'en_US.UTF-8', WSL_DISTRO_NAME: 'Ubuntu', WT_SESSION: 'abc' },
+      platform: 'linux',
+    }), false);
     assert.equal(detectUnicodeSupport({ env: {}, platform: 'darwin' }), true);
   });
 });

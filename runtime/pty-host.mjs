@@ -5,6 +5,7 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import * as collector from '../collector.mjs';
 import { computeNextRefreshDelay, createRenderWorker, stripAnsiAndNbsp } from '../hud.mjs';
+import { detectUnicodeSupport } from './encoding.mjs';
 import { resolveSpawnCommand } from './launch.mjs';
 import { resolveQuotaCachePath } from './quota.mjs';
 
@@ -28,7 +29,7 @@ export const IDLE_REFRESH_MS = 5_000;
 
 /**
  * agy 空闲（statusLine 停止写入）超过 IDLE_TAKEOVER_MS 后，倒计时会冻结。
- * 此时返回固定轮询间隔由外壳接管；否则返回 0 表示仍按状态调度。
+ * 此时返回外壳轮询间隔的上限，状态仍活跃时返回 0。
  */
 export function resolveIdleRefreshDelay({ now, lastStateMtimeMs, takeoverMs = IDLE_TAKEOVER_MS, refreshMs = IDLE_REFRESH_MS }) {
   if (!Number.isFinite(lastStateMtimeMs) || lastStateMtimeMs <= 0) return 0;
@@ -727,8 +728,10 @@ export async function runPtyHost({
 
   let { columns, rows } = getDimensions();
   const terminal = new Terminal({ cols: columns, rows, scrollback: 200, allowProposedApi: true });
+  const unicodeSupported = detectUnicodeSupport({ env, platform: ptyPlatform, ignorePtySession: true });
   const childEnv = {
     ...env,
+    AGY_HUD_PTY_UNICODE: unicodeSupported ? '1' : '0',
     ...(hostStatePath ? { AGY_HUD_HOST_STATE: hostStatePath } : {}),
   };
 
@@ -752,7 +755,7 @@ export async function runPtyHost({
 
   const paths = collector.agyPaths(env);
   const quotaCachePath = resolveQuotaCachePath(env, paths.home);
-  const renderWorker = createRenderWorker({ env, paths });
+  const renderWorker = createRenderWorker({ env: childEnv, paths });
 
   const wasRaw = Boolean(stdin.isRaw);
   const wasFlowing = stdin.readableFlowing === true;
@@ -826,13 +829,7 @@ export async function runPtyHost({
   };
 
   const scheduleByState = (now = Date.now()) => {
-    // statusLine 停写超过阈值说明 agy 进入空闲，此时由外壳按固定节奏接管刷新，
-    // 让倒计时继续走；用户一有输入，statusLine 恢复写入，此处会自动回到按状态调度。
     const idleDelay = resolveIdleRefreshDelay({ now, lastStateMtimeMs });
-    if (idleDelay > 0) {
-      scheduleNextTick(idleDelay);
-      return;
-    }
     const quotaCache = readJsonSafe(quotaCachePath);
     const delay = computeNextRefreshDelay({
       ...latestState,
@@ -840,9 +837,8 @@ export async function runPtyHost({
       expiresAt: quotaCache?.expiresAt,
       lastRefreshed: quotaCache?.lastRefreshed,
     }, now);
-    // 状态驱动的间隔最长可达 30 秒；但外壳需要更频繁地检查 agy 是否已进入空闲，
-    // 否则空闲后要等十几秒才接管刷新。这里给间隔加个上限，保证能及时接管。
-    scheduleNextTick(Math.min(delay, IDLE_REFRESH_MS));
+    // 空闲时仍在配额边界刷新，较长的间隔由轮询上限兜底。
+    scheduleNextTick(Math.min(delay, idleDelay || IDLE_REFRESH_MS));
   };
 
   const requestRefresh = async () => {
@@ -876,7 +872,8 @@ export async function runPtyHost({
         : 0;
       const workerCols = Math.max(1, columns - margin);
       const renderNow = Date.now();
-      const rendered = await renderWorker.renderSnapshot(latestState.stdin, { now: renderNow, cols: workerCols });
+      const stdinObservedAt = [latestState.seq, latestState.updatedAt].find(Number.isFinite) ?? lastStateMtimeMs;
+      const rendered = await renderWorker.renderSnapshot(latestState.stdin, { now: renderNow, stdinObservedAt, cols: workerCols });
       if (stopped || exited) return;
 
       const { screen, screenOutputSeq } = await new Promise((resolve) => {

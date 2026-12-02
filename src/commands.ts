@@ -155,8 +155,9 @@ function buildPreviewContext(
   quotaProbe: AgyQuotaProbe | null,
   unicodeSupported: boolean,
   now: number,
+  stdinObservedAt?: number,
 ): RenderContext {
-  const mergedQuota = mergeAgyQuotaProbe(quotaProbe, stdin, now);
+  const mergedQuota = mergeAgyQuotaProbe(quotaProbe, stdin, now, stdinObservedAt);
   return {
     stdin,
     transcript: { tools: [], skills: [], mcpServers: [], mcpErrors: [], agents: [], todos: [] },
@@ -259,7 +260,7 @@ export async function runHudCommand(
     const quota = (probeAnswers['agy.quota'] as AgyQuotaProbe | null) ?? null;
     const unicodeSupported = typeof probeAnswers['agy.unicode'] === 'boolean' ? probeAnswers['agy.unicode'] : true;
     const stdin = sampleStdin(facts);
-    const rendered = renderPlain(buildPreviewContext(stdin, merged, quota, unicodeSupported, now), getTerminalWidth(), now);
+    const rendered = renderPlain(buildPreviewContext(stdin, merged, quota, unicodeSupported, now, facts.heartbeat?.at), getTerminalWidth(), now);
     return { lines: rendered.split('\n') };
   }
 

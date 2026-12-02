@@ -10,6 +10,7 @@ const {
   parseQuotaSummary,
   enrichModelsWithQuotaSummary,
   backfillProviderQuotaFromModels,
+  normalizeQuotaModels,
 } = quotaModule;
 
 describe('quota / cloud', () => {
@@ -200,10 +201,13 @@ describe('quota / cloud', () => {
       };
 
       try {
+        const startedAt = Date.now();
         const quotas = await fetchQuotaFromCloud('token');
         assert.equal(quotas.length, 1);
         assert.equal(quotas.providerQuota.google.weekly.remainingFraction, 0.9906);
         assert.equal(quotas.providerQuota.google.weekly.resetTime, resetTime);
+        assert.ok(quotas.providerQuota.google.weekly.observedAt >= startedAt);
+        assert.equal(quotas[0].windows.weekly.observedAt, quotas.providerQuota.google.weekly.observedAt);
       } finally {
         globalThis.fetch = originalFetch;
       }
@@ -240,6 +244,7 @@ describe('quota / cloud', () => {
 
     test('backfills a provider group from model windows once the server stops returning it', () => {
       const now = Date.now();
+      const observedAt = now - 1_234;
       const weeklyReset = new Date(now + 3 * 24 * 60 * 60 * 1000).toISOString();
       const models = [
         {
@@ -247,7 +252,7 @@ describe('quota / cloud', () => {
           displayName: 'Gemini 3.5 Flash Lite',
           modelProvider: 'MODEL_PROVIDER_GOOGLE',
           remainingFraction: 0,
-          windows: { weekly: { remainingFraction: 0, resetTime: weeklyReset, observedAt: now } },
+          windows: { weekly: { remainingFraction: 0, resetTime: weeklyReset, observedAt } },
         },
         {
           id: 'claude-opus-5-5-high',
@@ -263,6 +268,8 @@ describe('quota / cloud', () => {
 
       assert.equal(resolved.google.weekly.remainingFraction, 0, 'google must come from live model window');
       assert.equal(resolved.google.weekly.resetTime, weeklyReset);
+      assert.equal(resolved.google.weekly.observedAt, observedAt);
+      assert.equal(resolved.google.fiveHour.observedAt, observedAt);
       assert.equal(resolved.claude.weekly.remainingFraction, 0.5, 'authoritative summary wins when present');
     });
 
@@ -275,6 +282,24 @@ describe('quota / cloud', () => {
         windows: { weekly: { remainingFraction: 0, resetTime: new Date(now - 60_000).toISOString(), observedAt: now } },
       }];
       assert.equal(backfillProviderQuotaFromModels(models, null, now), null);
+    });
+
+    test('keeps normalized image quotas independent when deriving conversational provider windows', () => {
+      const now = Date.parse('2026-11-19T10:00:00Z');
+      const resetTime = '2026-11-22T10:00:00Z';
+      const models = normalizeQuotaModels({
+        'gemini-3-pro-image': {
+          displayName: 'Gemini 3 Pro Image',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          quotaInfo: { remainingFraction: 0, resetTime },
+        },
+      }, ['gemini-3-pro-image'], now);
+      assert.equal(backfillProviderQuotaFromModels(models, null, now), null);
+
+      const summary = { google: { weekly: { remainingFraction: 0.75, resetTime, observedAt: now } } };
+      const enriched = enrichModelsWithQuotaSummary(models, summary);
+      assert.equal(enriched[0].windows.weekly.remainingFraction, 0);
+      assert.equal(enriched[0].windows.weekly.resetTime, resetTime);
     });
   });
 
@@ -545,7 +570,7 @@ describe('quota / cloud', () => {
           weekly: { remainingFraction: 0.65, resetTime: '2026-10-31T00:00:00Z' },
         },
       };
-      const enriched = enrichModelsWithQuotaSummary(models, summary, 123456);
+      const enriched = enrichModelsWithQuotaSummary(models, summary);
       assert.equal(enriched[0].windows.weekly.remainingFraction, 0.92);
       assert.equal(enriched[0].windows.fiveHour.remainingFraction, 0.55);
 

@@ -12,7 +12,8 @@ import { stripAnsi, textWidth, truncateTextToWidth, visibleWidth, wrapToWidth } 
 import { formatAgo, formatResetTime, wallClock } from '../src/render/time.ts';
 import { isLimitReached } from '../src/types.ts';
 import { extraCmdLabel } from '../src/extra-cmd.ts';
-import { computeNextRefreshDelay, createRenderWorker, terminalFilter } from '../hud.mjs';
+import { renderStdin } from '../src/main.ts';
+import { computeNextRefreshDelay, createRenderWorker, stripAnsiAndNbsp, terminalFilter } from '../hud.mjs';
 import * as collector from '../collector.mjs';
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -189,7 +190,8 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
     assert.doesNotMatch(tableOut, /Context .* │ .* 7d:/);
     assert.match(tableOut, /Google 5h\s+██████\s+100\.00%/);
     assert.match(tableOut, /Google week\s+████░░\s+60\.63%/);
-    assert.match(tableOut, /Claude 5h\s+██████\s+99\.99%/);
+    // Rounding can display 100.00% before the raw fraction is full, so the active countdown stays visible.
+    assert.match(tableOut, /Claude 5h\s+██████\s+100\.00%\s+~5h/);
     assert.match(tableOut, /Claude week\s+███░░░\s+57\.00%/);
     // 满额窗口服务端的 resetTime 只是 now+窗口长度（滑动值），不展示倒计时以免各机器不一致
     assert.match(tableOut, /Argon week\s+██████\s+100\.00%\s*$/m);
@@ -200,7 +202,7 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
       usageData: argonUsage,
       config: mergeConfig({ display: { quotaStyle: 'minimal' } }),
     }), 140, NOW));
-    assert.match(minimalArgon, /Argon 7d: 100\.00% \(7d\)/);
+    assert.match(minimalArgon, /Argon 7d: 100\.00%$/m);
   });
 
   test('supports zh-Hans, zh-Hant, compact layout, and Antigravity table/models/compact quota styles', () => {
@@ -664,7 +666,9 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
     assert.equal(fmt(3599_000), '59m 59s');
     assert.equal(fmt(3599_001), '1h');
     assert.equal(fmt(3600_000), '1h');
-    assert.equal(fmt(3600_001), '1h 1m');
+    assert.equal(fmt(3600_001), '1h');
+    assert.equal(fmt(3659_999), '1h');
+    assert.equal(fmt(3660_000), '1h 1m');
 
     // 1h .. < 24h
     assert.equal(fmt(90 * 60_000), '1h 30m');
@@ -676,11 +680,76 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
     assert.equal(fmt(24 * 3600_000 + 5 * 60_000), '1d 0h 5m');
     assert.equal(fmt(25 * 3600_000), '1d 1h');
     assert.equal(fmt(162 * 3600_000 + 3 * 60_000), '6d 18h 3m');
+    assert.equal(fmt(6 * 86400_000 + 26 * 60_000 + 56_000), '6d 0h 26m');
 
     // Past durations via formatAgo remain unchanged
     assert.equal(formatAgo(4 * 60_000), '4m ago');
     assert.equal(formatAgo(45_000), '45s ago');
     assert.equal(formatAgo(25 * 3600_000), '1d 1h ago');
+  });
+
+  test('status line replays both quota timers through a weekly minute boundary and an exhausted reset', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-quota-clock-'));
+    try {
+      const capturedAt = Date.parse('2026-12-02T10:36:10Z');
+      const fiveHourReset = '2026-12-02T11:01:06Z';
+      const stdin = {
+        model: { id: 'gemini-3-pro' },
+        quota: {
+          'gemini-5h': { remaining_fraction: 0, reset_time: fiveHourReset },
+          'gemini-weekly': { remaining_fraction: 0.8940946, reset_time: '2026-12-08T11:03:06Z' },
+          '3p-weekly': { remaining_fraction: 1, reset_in_seconds: 0 },
+        },
+      };
+      const paths = collector.logicPaths(collector.agyPaths({}, home), stdin);
+      const ask = async () => ({
+        'agy.quota': { models: [], providerQuota: { google: { fiveHour: { remainingFraction: 0, resetTime: fiveHourReset } } } },
+        'agy.unicode': true,
+      });
+      const at = async (elapsedMs) => {
+        const frame = await renderStdin(stdin, paths, ask, capturedAt + elapsedMs, 100, capturedAt);
+        return frame.lines.map(stripAnsiAndNbsp).join('\n');
+      };
+
+      const first = await at(0);
+      assert.match(first, /Google 5h\s+\S+\s+0\.00%\s+~24m56s/);
+      assert.match(first, /Google week\s+\S+\s+89\.41%\s+~6d0h26m\s+│\s+Claude week\s+\S+\s+100\.00%$/m);
+      assert.match(await at(1_000), /Google 5h\s+\S+\s+0\.00%\s+~24m55s/);
+      assert.match(await at(56_000), /Google week.*~6d0h26m/);
+      assert.match(await at(56_001), /Google week.*~6d0h25m/);
+      assert.match(await at(1_495_999), /Google 5h.*~1s/);
+      assert.match(await at(1_496_000), /Google 5h\s+\S+\s+100\.00%\s+│/);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test('minimal status line hides the full Antigravity timer while keeping real reset times', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-quota-minimal-'));
+    try {
+      const userPaths = collector.agyPaths({}, home);
+      fs.mkdirSync(userPaths.hudDir, { recursive: true });
+      fs.writeFileSync(userPaths.configPath, JSON.stringify({ display: { quotaStyle: 'minimal' } }));
+      const resetAt = NOW + 3_656_000;
+      const resetTime = new Date(resetAt).toISOString();
+      const paths = collector.logicPaths(userPaths, null);
+      const status = async (fraction, rateLimits) => {
+        const input = {
+          model: { id: 'gemini-3-pro' },
+          quota: { 'gemini-5h': { remaining_fraction: fraction, reset_time: resetTime } },
+          rate_limits: rateLimits,
+        };
+        const frame = await renderStdin(input, paths, async () => ({ 'agy.unicode': true }), NOW, 100);
+        return frame.lines.map(stripAnsiAndNbsp).join('\n');
+      };
+
+      assert.match(await status(1), /5h: 100\.00%$/m);
+      assert.match(await status(0.99999), /5h: 99\.99% \(1h\)/);
+      assert.match(await status(0), /Limit \(1h\)/);
+      assert.match(await status(1, { five_hour: { used_percentage: 0, resets_at: resetAt / 1000 } }), /5h: 100% \(1h\)/);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test('provider table and models table align vertical bars cleanly within 80-column terminal', () => {
@@ -985,7 +1054,7 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
     const wc = wallClock(undefined);
     assert.equal(formatResetTime(new Date(NOW + 3_599_000), 'relative', wc, NOW), '59m 59s');
     assert.equal(formatResetTime(new Date(NOW + 3_600_000), 'relative', wc, NOW), '1h');
-    assert.equal(formatResetTime(new Date(NOW + 3_600_001), 'relative', wc, NOW), '1h 1m');
+    assert.equal(formatResetTime(new Date(NOW + 3_600_001), 'relative', wc, NOW), '1h');
 
     const exactHourDelay = computeNextRefreshDelay({
       stdin: {
@@ -1052,6 +1121,7 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
       assert.equal(savedBucket.reset_in_seconds, 42);
       assert.equal(Date.parse(savedBucket.reset_time), savedState.seq + 42_000);
 
+      let cloudQuota = null;
       const worker = createRenderWorker({
         env,
         paths: collector.agyPaths(env),
@@ -1059,6 +1129,7 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
           const out = {};
           for (const n of names) {
             if (n === 'agy.unicode') out[n] = true;
+            else if (n === 'agy.quota') out[n] = cloudQuota;
             else out[n] = null;
           }
           return out;
@@ -1072,6 +1143,18 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
         assert.match(r1.plainLines.join('\n'), /\(42s\)/);
         assert.match(r2.plainLines.join('\n'), /\(37s\)/);
         assert.match(r3.plainLines.join('\n'), /\(30s\)/);
+
+        cloudQuota = {
+          models: [],
+          providerQuota: {
+            google: { fiveHour: { remainingFraction: 0.24, resetTime: new Date(now0 + 42_000).toISOString(), observedAt: now0 + 5_000 } },
+          },
+        };
+        const replay = await worker.renderSnapshot({
+          ...stdinRelative,
+          quota: { 'gemini-5h': { remaining_fraction: 1, reset_in_seconds: 0 } },
+        }, { now: now0 + 12_000, stdinObservedAt: now0, cols: 100 });
+        assert.match(replay.plainLines.join('\n'), /24(?:\.00)?% \(30s\)/);
       } finally {
         worker.close();
       }

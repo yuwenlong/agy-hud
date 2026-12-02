@@ -379,7 +379,7 @@ export function computeNextRefreshDelay(state, now = Date.now()) {
   } else if (futureResets.length > 0) {
     const minuteDelay = Math.min(...futureResets.map((ts) => {
       const rem = ts - now;
-      return ((rem - 1) % 60_000) + 1 + MINUTE_MARGIN_MS;
+      return (rem % 60_000) + MINUTE_MARGIN_MS;
     }));
     const checkCap = Number.isFinite(expiresAt) && expiresAt > now
       ? Math.min(QUOTA_CHECK_INTERVAL_MS, Math.max(500, expiresAt - now + MINUTE_MARGIN_MS))
@@ -598,13 +598,15 @@ export function createRenderWorker({
     };
   };
 
-  const executeRender = async (stdin, { now = Date.now(), cols = null, argv = [] } = {}) => {
+  const executeRender = async (stdin, { now = Date.now(), stdinObservedAt, cols = null, argv = [] } = {}) => {
     if (disposed) throw new Error('render worker closed');
     if (!stdin || typeof stdin !== 'object') {
       return { lines: [], plainLines: [], snapshot: null, failed: false, fallbackRepo: null, cols, now };
     }
 
-    const effectiveStdin = stabilizeStdinQuota(stdin, now);
+    const effectiveStdin = Number.isFinite(stdinObservedAt)
+      ? materializeStdinQuotaResets(stdin, stdinObservedAt)
+      : stabilizeStdinQuota(stdin, now);
     const setting = collector.userSettings(paths);
     const usage = collector.usagePaths(paths, env, setting);
     const cwd = effectiveStdin.workspace?.current_dir ?? effectiveStdin.cwd ?? null;
@@ -642,7 +644,7 @@ export function createRenderWorker({
       worker.pending = { resolve, reject, timer, probes };
       worker.responseBytes = Buffer.byteLength(worker.buffered);
       try {
-        worker.child.stdin.write(`${JSON.stringify({ stdin: effectiveStdin, now, cols, paths: named, persistent: true })}\n`);
+        worker.child.stdin.write(`${JSON.stringify({ stdin: effectiveStdin, now, stdinObservedAt, cols, paths: named, persistent: true })}\n`);
       } catch (err) {
         clearTimeout(timer);
         worker.pending = null;

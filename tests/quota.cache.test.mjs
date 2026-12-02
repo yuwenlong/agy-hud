@@ -11,6 +11,7 @@ import {
 const {
   isCachePayloadFresh,
   readCache,
+  readCacheRaw,
   writeCache,
   getCachedTier,
   readCacheLastRefreshed,
@@ -316,32 +317,98 @@ describe('quota / cache', () => {
       const previousCache = fs.existsSync(CACHE_PATH) ? fs.readFileSync(CACHE_PATH, 'utf8') : null;
       try {
         fs.rmSync(CACHE_PATH, { force: true });
-        const futureReset = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+        const observedAt = Date.now();
+        const later = observedAt + 1_000;
+        const futureReset = new Date(observedAt + 7 * 24 * 60 * 60 * 1000).toISOString();
         const data = [{ id: 'm', remainingFraction: 0.5, resetTime: null, windows: {} }];
         const fullProviderQuota = {
           google: {
             fiveHour: { remainingFraction: 0.9, resetTime: futureReset },
             weekly: { remainingFraction: 0.9, resetTime: futureReset },
           },
-          claude: { weekly: { remainingFraction: 0.8, resetTime: futureReset } },
+          claude: { weekly: { remainingFraction: 0.8, resetTime: futureReset, observedAt } },
         };
-        writeCache(data, 'tok', null, null, fullProviderQuota);
+        writeCache(data, 'tok', null, null, fullProviderQuota, CACHE_PATH, observedAt);
 
         // Second write only carries google fiveHour (claude missing, google weekly omitted)
         const partialProviderQuota = {
-          google: { fiveHour: { remainingFraction: 0.85, resetTime: futureReset } },
+          google: { fiveHour: { remainingFraction: 0.85, resetTime: futureReset, observedAt: later } },
         };
-        writeCache(data, 'tok', null, null, partialProviderQuota);
+        writeCache(data, 'tok', null, null, partialProviderQuota, CACHE_PATH, later);
 
         const payload = readCachePayload('tok');
         assert.ok(payload);
         assert.equal(payload.providerQuota.google.fiveHour.remainingFraction, 0.85);
         assert.equal(payload.providerQuota.google.weekly.remainingFraction, 0.9, 'sibling window inside same provider must be preserved');
         assert.equal(payload.providerQuota.claude.weekly.remainingFraction, 0.8, 'claude provider quota must be preserved');
+        assert.equal(payload.lastRefreshed, later);
+        assert.equal(payload.providerQuota.google.fiveHour.observedAt, later);
+        assert.equal(payload.providerQuota.google.weekly.observedAt, undefined);
+        assert.equal(payload.providerQuota.claude.weekly.observedAt, observedAt);
       } finally {
         if (previousCache === null) fs.rmSync(CACHE_PATH, { force: true });
         else fs.writeFileSync(CACHE_PATH, previousCache);
       }
+    });
+
+    test('image-only refresh discards the legacy derived Google quota and preserves unrelated providers', () => {
+      const now = Date.parse('2026-11-19T10:00:00Z');
+      const day = 86_400_000;
+      const weekly = { remainingFraction: 0, resetTime: new Date(now + 3 * day).toISOString() };
+      const fiveHour = { remainingFraction: 1, resetTime: null, disabled: true };
+      const claude = { weekly: { remainingFraction: 0.8, resetTime: new Date(now + 6 * day).toISOString() } };
+      const argon = { fiveHour };
+      const image = {
+        id: 'gemini-3-pro-image', ...weekly, window: 'weekly',
+        windows: { weekly: { ...weekly, observedAt: now } },
+      };
+      const legacy = {
+        version: 3, expiresAt: now + 30_000, lastRefreshed: now,
+        tokenHash: quotaModule.getTokenHash('tok'),
+        data: [image, { id: 'claude-sonnet-4-6', ...claude.weekly }],
+        providerQuota: { google: { fiveHour, weekly }, claude, argon },
+      };
+      withCacheFile(JSON.stringify(legacy), () => {
+        for (const elapsedDays of [1, 4, 30]) {
+          const refreshedAt = now + elapsedDays * day;
+          const ownWeekly = { remainingFraction: 0.4, resetTime: new Date(refreshedAt + 3 * day).toISOString(), observedAt: refreshedAt };
+          writeCache([{ ...image, ...ownWeekly, windows: { weekly: ownWeekly } }], 'tok', null, null, null, CACHE_PATH, refreshedAt);
+          const saved = readCacheRaw(CACHE_PATH);
+          assert.equal(saved.providerQuota.google, undefined);
+          assert.deepEqual(saved.providerQuota.argon, argon);
+          assert.equal(saved.providerQuota.claude?.weekly.remainingFraction, elapsedDays < 6 ? 0.8 : undefined);
+          assert.deepEqual(saved.data[0].windows.weekly, ownWeekly);
+        }
+      });
+    });
+
+    test('refresh expires five-hour disablement tied to an exhausted week and preserves independent disablement', () => {
+      const now = Date.parse('2026-11-19T10:00:00Z');
+      const expiredAt = now + 60_000;
+      const observedAt = now - 1000;
+      const weekly = { remainingFraction: 0, resetTime: new Date(expiredAt).toISOString(), observedAt };
+      const tied = { remainingFraction: 1, resetTime: null, disabled: true, observedAt };
+      const independent = { ...tied, observedAt: now };
+      const model = { id: 'gemini-3-pro', ...weekly, windows: { fiveHour: tied, weekly } };
+      withCacheFile(null, () => {
+        writeCache([model], 'tok', null, null, {
+          google: { fiveHour: tied, weekly },
+          claude: { fiveHour: independent, weekly },
+          argon: { fiveHour: tied },
+        }, CACHE_PATH, now);
+        writeCache([{ id: model.id, remainingFraction: 1 }], 'tok', null, null, null, CACHE_PATH, now + 1_000);
+        const stillActive = readCacheRaw(CACHE_PATH);
+        assert.deepEqual(stillActive.providerQuota.google, { fiveHour: tied, weekly });
+        assert.deepEqual(stillActive.data[0].windows.fiveHour, tied);
+
+        writeCache([{ id: model.id, remainingFraction: 1 }], 'tok', null, null, null, CACHE_PATH, expiredAt);
+
+        const saved = readCacheRaw(CACHE_PATH);
+        assert.equal(saved.providerQuota.google, undefined);
+        assert.equal(saved.data[0].windows.fiveHour, undefined);
+        assert.deepEqual(saved.providerQuota.claude, { fiveHour: independent });
+        assert.deepEqual(saved.providerQuota.argon, { fiveHour: tied });
+      });
     });
 
     test('writeCache drops expired providerQuota windows, sanitizes expired model resetTime, and bounds expiresAt by providerQuota', () => {

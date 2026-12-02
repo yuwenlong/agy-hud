@@ -27,37 +27,37 @@ export function classifyQuotaProvider(
   return null;
 }
 
-function toStdinQuotaWindow(bucket: AgyStdinQuotaBucket | undefined, now = Date.now()): AgyQuotaWindow | undefined {
+function toStdinQuotaWindow(bucket: AgyStdinQuotaBucket | undefined, now: number, observedAt: number): AgyQuotaWindow | undefined {
+  if (bucket?.disabled === true) return { remainingFraction: 1, resetTime: null, disabled: true, observedAt };
   if (!bucket || typeof bucket.remaining_fraction !== 'number' || !Number.isFinite(bucket.remaining_fraction)) {
     return undefined;
   }
+
+  const remainingFraction = Math.min(1, Math.max(0, bucket.remaining_fraction));
   let resetTime: string | null = typeof bucket.reset_time === 'string' && bucket.reset_time ? bucket.reset_time : null;
-  if (!resetTime && typeof bucket.reset_in_seconds === 'number' && Number.isFinite(bucket.reset_in_seconds)) {
-    if (bucket.reset_in_seconds > 0) {
-      resetTime = new Date(now + bucket.reset_in_seconds * 1000).toISOString();
-    } else {
-      return undefined;
-    }
+  const relativeReset = !resetTime && typeof bucket.reset_in_seconds === 'number' && Number.isFinite(bucket.reset_in_seconds)
+    ? bucket.reset_in_seconds : null;
+  if (relativeReset !== null && relativeReset > 0) {
+    resetTime = new Date(observedAt + relativeReset * 1000).toISOString();
   }
-  if (resetTime) {
-    const ts = Date.parse(resetTime);
-    if (Number.isFinite(ts) && ts <= now) {
-      return undefined;
-    }
+  const resetMs = parseResetMs(resetTime);
+  // agy signals a confirmed full bucket with the Unix epoch or a relative-only zero.
+  if (bucket.remaining_fraction === 1 && (resetMs === 0 || relativeReset === 0)) {
+    return { remainingFraction, resetTime: null, disabled: false, observedAt };
   }
-  return {
-    remainingFraction: Math.min(1, Math.max(0, bucket.remaining_fraction)),
-    resetTime,
-  };
+  if (relativeReset !== null && relativeReset <= 0) return undefined;
+  if (remainingFraction < 1 && resetMs !== null && resetMs <= now) return undefined;
+  return { remainingFraction, resetTime, observedAt };
 }
 
 function parseProviderStdinWindows(
   fiveBucket: AgyStdinQuotaBucket | undefined,
   weekBucket: AgyStdinQuotaBucket | undefined,
-  now = Date.now(),
+  now: number,
+  observedAt: number,
 ): AgyProviderWindows | undefined {
-  const fiveHour = toStdinQuotaWindow(fiveBucket, now);
-  const weekly = toStdinQuotaWindow(weekBucket, now);
+  const fiveHour = toStdinQuotaWindow(fiveBucket, now, observedAt);
+  const weekly = toStdinQuotaWindow(weekBucket, now, observedAt);
   if (!fiveHour && !weekly) return undefined;
   return {
     ...(fiveHour ? { fiveHour } : {}),
@@ -65,20 +65,21 @@ function parseProviderStdinWindows(
   };
 }
 
-export function parseAgyStdinQuota(quotaObj: StdinData['quota'], now = Date.now()): AgyProviderQuotaSummary | null {
+export function parseAgyStdinQuota(quotaObj: StdinData['quota'], now = Date.now(), observedAt = now): AgyProviderQuotaSummary | null {
   if (!quotaObj || typeof quotaObj !== 'object') return null;
   const result: AgyProviderQuotaSummary = {};
 
-  const google = parseProviderStdinWindows(quotaObj['gemini-5h'], quotaObj['gemini-weekly'], now);
+  const google = parseProviderStdinWindows(quotaObj['gemini-5h'], quotaObj['gemini-weekly'], now, observedAt);
   if (google) result.google = google;
 
-  const claude = parseProviderStdinWindows(quotaObj['3p-5h'], quotaObj['3p-weekly'], now);
+  const claude = parseProviderStdinWindows(quotaObj['3p-5h'], quotaObj['3p-weekly'], now, observedAt);
   if (claude) result.claude = claude;
 
   const argon = parseProviderStdinWindows(
     quotaObj['argon-5h'],
     quotaObj['argon-weekly'] ?? quotaObj['gemini-argon-wtu-weekly'],
     now,
+    observedAt,
   );
   if (argon) result.argon = argon;
 
@@ -93,11 +94,21 @@ function isNonExpiredWindow(win: AgyQuotaWindow | undefined, now: number): win i
 }
 
 const RESET_TIME_SKEW_MS = 60_000;
+const FIVE_HOUR_THRESHOLD_MS = 12 * 60 * 60 * 1000;
 
 function parseResetMs(resetTime: string | null | undefined): number | null {
   if (!resetTime) return null;
   const ts = Date.parse(resetTime);
   return Number.isFinite(ts) ? ts : null;
+}
+
+export function getLegacyModelQuotaWindow(model: AgyModelQuota, now: number): { key: keyof AgyProviderWindows; quota: AgyQuotaWindow } | undefined {
+  if (!model.resetTime || model.windows?.fiveHour || model.windows?.weekly) return undefined;
+  const resetMs = parseResetMs(model.resetTime);
+  if (resetMs === null) return undefined;
+  const remainingMs = resetMs - now;
+  const key = model.window ?? (remainingMs > 0 ? (remainingMs < FIVE_HOUR_THRESHOLD_MS ? 'fiveHour' : 'weekly') : null);
+  return key ? { key, quota: { remainingFraction: model.remainingFraction, resetTime: model.resetTime } } : undefined;
 }
 
 export function pickFresherQuotaWindow(
@@ -146,6 +157,71 @@ export function pickFresherQuotaWindow(
   return curTs !== null && incTs !== null && incTs > curTs ? incoming : current;
 }
 
+function pickStdinQuotaWindow(
+  current: AgyQuotaWindow | undefined,
+  incoming: AgyQuotaWindow | undefined,
+  now: number,
+): AgyQuotaWindow | undefined {
+  if (!incoming) return current;
+
+  const currentObservedAt = current?.observedAt;
+  const newerCloud = typeof currentObservedAt === 'number' && Number.isFinite(currentObservedAt) &&
+    currentObservedAt > (incoming.observedAt ?? now) ? current : undefined;
+  if (newerCloud?.disabled === true && isNonExpiredWindow(newerCloud, now)) return newerCloud;
+
+  // The native parser sets this flag only for confirmed full or disabled buckets without a timer.
+  if (incoming.disabled !== undefined) {
+    const cloudResetMs = parseResetMs(newerCloud?.resetTime);
+    if (
+      newerCloud && !newerCloud.disabled && (incoming.disabled || newerCloud.remainingFraction < 1) &&
+      cloudResetMs !== null && cloudResetMs > now
+    ) {
+      return newerCloud;
+    }
+    return incoming;
+  }
+
+  // A full cloud snapshot can carry a sliding timestamp, so prefer an active CLI timer.
+  const resetMs = parseResetMs(incoming.resetTime);
+  if (current && current.remainingFraction >= 1 && incoming.remainingFraction < 1 && resetMs !== null && resetMs > now) {
+    return incoming;
+  }
+  return pickFresherQuotaWindow(current, incoming, now);
+}
+
+function resolveCachedProviderWindow(
+  cached: AgyQuotaWindow | undefined,
+  models: AgyModelQuota[],
+  provider: AgyProviderKey,
+  windowKey: keyof AgyProviderWindows,
+  now: number,
+): AgyQuotaWindow | undefined {
+  const liveCached = isNonExpiredWindow(cached, now) ? cached : undefined;
+  if (Number.isFinite(liveCached?.observedAt)) return liveCached;
+
+  let fallback = cached;
+  let matchingObservedAt: number | undefined;
+  const cachedResetMs = parseResetMs(liveCached?.resetTime);
+  for (const model of models) {
+    if (!model || isAgyImageModel(model.id, model.displayName) || classifyQuotaProvider(model.id, model.displayName, model.modelProvider) !== provider) continue;
+    const legacy = getLegacyModelQuotaWindow(model, now);
+    const win = model.windows?.[windowKey] ?? (legacy?.key === windowKey ? legacy.quota : undefined);
+    if (!isNonExpiredWindow(win, now) || !Number.isFinite(win.remainingFraction)) continue;
+    if (!liveCached) {
+      fallback = pickFresherQuotaWindow(fallback, win, now);
+      continue;
+    }
+
+    const sameReset = win.resetTime === liveCached.resetTime || (cachedResetMs !== null && parseResetMs(win.resetTime) === cachedResetMs);
+    if (!sameReset || win.remainingFraction !== liveCached.remainingFraction || Boolean(win.disabled) !== Boolean(liveCached.disabled)) continue;
+    const observedAt = win.observedAt;
+    if (typeof observedAt === 'number' && Number.isFinite(observedAt) && observedAt > (matchingObservedAt ?? -Infinity)) {
+      matchingObservedAt = observedAt;
+    }
+  }
+  return liveCached && matchingObservedAt !== undefined ? { ...liveCached, observedAt: matchingObservedAt } : fallback;
+}
+
 function pickModelTopLevelWindow(
   windows: { fiveHour?: AgyQuotaWindow; weekly?: AgyQuotaWindow },
   now: number,
@@ -156,8 +232,13 @@ function pickModelTopLevelWindow(
   return five ?? week;
 }
 
-export function mergeAgyQuotaProbe(probe: AgyQuotaProbe | null | undefined, stdin: StdinData, now = Date.now()): AgyQuotaProbe | null {
-  const stdinPq = parseAgyStdinQuota(stdin.quota, now);
+export function mergeAgyQuotaProbe(
+  probe: AgyQuotaProbe | null | undefined,
+  stdin: StdinData,
+  now = Date.now(),
+  stdinObservedAt = now,
+): AgyQuotaProbe | null {
+  const stdinPq = parseAgyStdinQuota(stdin.quota, now, stdinObservedAt);
   if (!probe && !stdinPq) return null;
   const base: AgyQuotaProbe = probe
     ? { ...probe, models: [...(probe.models ?? [])] }
@@ -171,8 +252,15 @@ export function mergeAgyQuotaProbe(probe: AgyQuotaProbe | null | undefined, stdi
     const prevWin = prevPq[key];
     const incWin = stdinPq[key];
     if (!prevWin && !incWin) continue;
-    const fiveHour = pickFresherQuotaWindow(prevWin?.fiveHour, incWin?.fiveHour, now);
-    const weekly = pickFresherQuotaWindow(prevWin?.weekly, incWin?.weekly, now);
+    const mergeWindow = (windowKey: keyof AgyProviderWindows) => {
+      const cached = prevWin?.[windowKey];
+      const incoming = incWin?.[windowKey];
+      if (!incoming) return cached;
+      const prior = resolveCachedProviderWindow(cached, base.models, key, windowKey, now);
+      return pickStdinQuotaWindow(prior, incoming, now);
+    };
+    const fiveHour = mergeWindow('fiveHour');
+    const weekly = mergeWindow('weekly');
     const nextWin: AgyProviderWindows = {};
     if (fiveHour) nextWin.fiveHour = fiveHour;
     if (weekly) nextWin.weekly = weekly;
@@ -187,19 +275,21 @@ export function mergeAgyQuotaProbe(probe: AgyQuotaProbe | null | undefined, stdi
     if (!stdinSummary) return m;
 
     const windows = { ...(m.windows ?? {}) };
+    const legacy = getLegacyModelQuotaWindow(m, now);
+    if (legacy) windows[legacy.key] = legacy.quota;
     let changed = false;
 
     if (stdinSummary.fiveHour) {
-      const pickedFive = pickFresherQuotaWindow(windows.fiveHour, stdinSummary.fiveHour, now);
+      const pickedFive = pickStdinQuotaWindow(windows.fiveHour, stdinSummary.fiveHour, now);
       if (pickedFive === stdinSummary.fiveHour) {
-        windows.fiveHour = { ...stdinSummary.fiveHour, observedAt: now };
+        windows.fiveHour = pickedFive;
         changed = true;
       }
     }
     if (stdinSummary.weekly) {
-      const pickedWeek = pickFresherQuotaWindow(windows.weekly, stdinSummary.weekly, now);
+      const pickedWeek = pickStdinQuotaWindow(windows.weekly, stdinSummary.weekly, now);
       if (pickedWeek === stdinSummary.weekly) {
-        windows.weekly = { ...stdinSummary.weekly, observedAt: now };
+        windows.weekly = pickedWeek;
         changed = true;
       }
     }

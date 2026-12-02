@@ -11,6 +11,8 @@ import {
   resolveDeprecatedIds,
   normalizeQuotaModels,
   createUnavailableQuotaResult,
+  isQuotaImageModel,
+  modelProviderKey,
 } from './models.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -294,12 +296,13 @@ export async function fetchTierFromCloud(accessToken) {
   return null;
 }
 
-export function parseQuotaSummary(data) {
+export function parseQuotaSummary(data, observedAt) {
   const groups = Array.isArray(data?.groups)
     ? data.groups
     : (Array.isArray(data?.quotaSummary?.groups) ? data.quotaSummary.groups : null);
   if (!groups) return null;
   const result = { google: {}, claude: {}, argon: {} };
+  const observation = Number.isFinite(observedAt) ? { observedAt } : {};
   let hasAny = false;
   for (const group of groups) {
     if (!group || !Array.isArray(group.buckets)) continue;
@@ -324,7 +327,7 @@ export function parseQuotaSummary(data) {
           ? 'weekly'
           : (windowRaw === '5h' || bucketId.includes('5h') || bucketId.includes('fiveHour')) ? 'fiveHour' : null;
         if (winType && !result[target][winType]) {
-          result[target][winType] = { remainingFraction: 1, resetTime: null, disabled: true };
+          result[target][winType] = { remainingFraction: 1, resetTime: null, disabled: true, ...observation };
           hasAny = true;
         }
         continue;
@@ -344,7 +347,7 @@ export function parseQuotaSummary(data) {
 
       const existing = result[target][winType];
       if (!existing || rf < existing.remainingFraction) {
-        result[target][winType] = { remainingFraction: rf, resetTime: b.resetTime };
+        result[target][winType] = { remainingFraction: rf, resetTime: b.resetTime, ...observation };
         hasAny = true;
       }
     }
@@ -357,42 +360,27 @@ export function parseQuotaSummary(data) {
   return result;
 }
 
-export function enrichModelsWithQuotaSummary(models, summary, now = Date.now()) {
+export function enrichModelsWithQuotaSummary(models, summary) {
   if (!Array.isArray(models) || !summary) return models;
   const hasGoogle = summary.google && (summary.google.weekly || summary.google.fiveHour);
   const hasClaude = summary.claude && (summary.claude.weekly || summary.claude.fiveHour);
   const hasArgon = summary.argon && (summary.argon.weekly || summary.argon.fiveHour);
   if (!hasGoogle && !hasClaude && !hasArgon) return models;
   return models.map((m) => {
-    if (!m || !m.id) return m;
-    const isArgon = /argon/i.test(m.id) || /argon/i.test(m.displayName || '');
-    const isGoogle = !isArgon && (m.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(m.id) || /gemini/i.test(m.displayName || ''));
-    const isClaude = m.modelProvider === 'MODEL_PROVIDER_ANTHROPIC' || /claude/i.test(m.id) || /claude/i.test(m.displayName || '') || /gpt/i.test(m.id) || /gpt/i.test(m.displayName || '');
-    const key = isArgon ? 'argon' : isGoogle ? 'google' : isClaude ? 'claude' : null;
+    if (isQuotaImageModel(m)) return m;
+    const key = modelProviderKey(m);
     if (!key) return m;
     const providerSummary = summary[key];
     if (!providerSummary) return m;
     const windows = { ...(m.windows || {}) };
     if (providerSummary.weekly) {
-      windows.weekly = { remainingFraction: providerSummary.weekly.remainingFraction, resetTime: providerSummary.weekly.resetTime, observedAt: now };
+      windows.weekly = providerSummary.weekly;
     }
     if (providerSummary.fiveHour) {
-      windows.fiveHour = { remainingFraction: providerSummary.fiveHour.remainingFraction, resetTime: providerSummary.fiveHour.resetTime, observedAt: now };
+      windows.fiveHour = providerSummary.fiveHour;
     }
     return { ...m, windows };
   });
-}
-
-function modelProviderKey(m) {
-  if (!m || !m.id) return null;
-  if (/argon/i.test(m.id) || /argon/i.test(m.displayName || '')) return 'argon';
-  if (m.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(m.id) || /gemini/i.test(m.displayName || '')) return 'google';
-  if (
-    m.modelProvider === 'MODEL_PROVIDER_ANTHROPIC'
-    || /claude/i.test(m.id) || /claude/i.test(m.displayName || '')
-    || /gpt/i.test(m.id) || /gpt/i.test(m.displayName || '')
-  ) return 'claude';
-  return null;
 }
 
 /**
@@ -407,7 +395,7 @@ export function backfillProviderQuotaFromModels(models, summary, now = Date.now(
     const fromSummary = summary?.[key] || null;
     const fromModels = {};
     for (const m of list) {
-      if (modelProviderKey(m) !== key) continue;
+      if (isQuotaImageModel(m) || modelProviderKey(m) !== key) continue;
       for (const winKey of ['fiveHour', 'weekly']) {
         const win = m.windows?.[winKey];
         if (!win || typeof win.remainingFraction !== 'number') continue;
@@ -417,7 +405,7 @@ export function backfillProviderQuotaFromModels(models, summary, now = Date.now(
         }
         const cur = fromModels[winKey];
         if (!cur || win.remainingFraction < cur.remainingFraction) {
-          fromModels[winKey] = { remainingFraction: win.remainingFraction, resetTime: win.resetTime ?? null };
+          fromModels[winKey] = { ...win, resetTime: win.resetTime ?? null };
         }
       }
     }
@@ -430,7 +418,7 @@ export function backfillProviderQuotaFromModels(models, summary, now = Date.now(
     if (weekly) group.weekly = weekly;
     if (weekly && weekly.remainingFraction <= 0) {
       // 周额度耗尽时 5h 窗口不适用（与 agy /usage 的 disabled 文案一致）
-      group.fiveHour = { remainingFraction: 1, resetTime: null, disabled: true };
+      group.fiveHour = { remainingFraction: 1, resetTime: null, disabled: true, observedAt: weekly.observedAt };
     } else {
       const five = pick('fiveHour');
       if (five) group.fiveHour = five;
@@ -462,7 +450,7 @@ export async function fetchQuotaStatusFromAICode(accessToken, config = {}) {
       signal: controller.signal,
     });
     if (!r.ok) return null;
-    return parseQuotaSummary(await r.json());
+    return parseQuotaSummary(await r.json(), Date.now());
   } catch {
     return null;
   } finally {
@@ -484,7 +472,7 @@ export async function fetchUserQuotaSummaryFromCloud(accessToken, injectedConfig
         signal: controller.signal,
       });
       if (!r.ok) continue;
-      const parsed = parseQuotaSummary(await r.json());
+      const parsed = parseQuotaSummary(await r.json(), Date.now());
       if (parsed) {
         summary = parsed;
         break;
@@ -548,7 +536,7 @@ export async function fetchQuotaFromCloud(accessToken) {
     const summary = await summaryPromise;
     const resolvedSummary = backfillProviderQuotaFromModels(normalized, summary, Date.now());
     if (resolvedSummary) {
-      normalized = enrichModelsWithQuotaSummary(normalized, resolvedSummary, Date.now());
+      normalized = enrichModelsWithQuotaSummary(normalized, resolvedSummary);
       normalized.providerQuota = resolvedSummary;
     }
   } catch {}

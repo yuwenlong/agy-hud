@@ -109,6 +109,7 @@ export interface CommandRequest {
 export interface InitMessage {
   stdin: StdinData | null;
   now: number;
+  stdinObservedAt?: number;
   paths: Paths;
   command?: CommandRequest;
   persistent?: boolean;

@@ -225,6 +225,212 @@ describe('transcript / subagents & cursors', () => {
     }
   });
 
+  test('renderStdin shows each parallel Antigravity subagent’s launch time across transcript reads', async () => {
+    const tmp = makeTmpDir('agy-hud-main-agent-time-');
+    try {
+      const dataDir = path.join(tmp, 'data');
+      const transcriptPath = path.join(tmp, 'transcript.jsonl');
+      const agents = [
+        ['scan first', '12m 58s', '39'],
+        ['scan second', '12m 56s', '41'],
+        ['scan third', '12m 53s', '44'],
+        ['scan fourth', '12m 51s', '46'],
+        ['scan fifth', '12m 48s', '49'],
+      ];
+      const write = (records) => fs.appendFileSync(transcriptPath, `${records.map((record) => JSON.stringify(record)).join('\n')}\n`);
+      write([{
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-19T09:00:00Z',
+        tool_calls: agents.map(([role], index) => index === 3
+          ? { name: 'swarm', args: { action: 'add', name: 'scout', brief: role } }
+          : { name: 'invoke_subagent', args: { TypeName: 'scout', Role: role } }),
+      }]);
+      const receipts = agents.map(([, , seconds], index) => ({
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: index === 0 ? undefined : `2026-11-19T09:02:${seconds}.400Z`,
+        content: `Created At: 2026-11-19T17:02:${seconds}+08:00\nCreated the following subagent:\n{"conversationId":"sub-timed-${index}"}`,
+      }));
+      write(receipts.slice(0, 2));
+      await parseTranscript(transcriptPath, dataDir);
+      write(receipts.slice(2));
+
+      const out = await renderStdin(
+        { subagents: agents.map(([role]) => ({ name: 'scout', role, status: 'working' })).reverse() },
+        emptyPaths(dataDir, transcriptPath),
+        async () => ({ 'agy.unicode': true }),
+        Date.parse('2026-11-19T09:15:37.500Z'),
+        160,
+      );
+
+      const plain = out.lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\u00A0/g, ' '));
+      assert.deepEqual(plain.filter((line) => line.includes('◐ scout')), agents.map(([role, elapsed]) => `◐ scout (${role}) ${elapsed}`));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('Antigravity launch timing rejects unrelated output and keeps the dispatch fallback for unusable receipt timestamps', async () => {
+    const tmp = makeTmpDir('agy-hud-tx-launch-time-');
+    try {
+      const transcriptPath = path.join(tmp, 'transcript.jsonl');
+      const createdAt = '2026-11-19T09:00:10.000Z';
+      const header = 'Created At: 2026-11-19T17:00:16+08:00\r\n';
+      const launch = (id) => `Created the following subagent:\n{"conversationId":"${id}"}`;
+      fs.writeFileSync(transcriptPath, [
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: createdAt,
+          tool_calls: [
+            { name: 'read_file', args: { Path: '/tmp/example' } },
+            ...Array.from({ length: 4 }, () => ({ name: 'invoke_subagent', args: { TypeName: 'scout' } })),
+          ],
+        },
+        { type: 'GENERIC', content: `${header}Showing lines 1 to 2\n1: ${launch('fake-file-1234')}` },
+        { type: 'GENERIC', created_at: '2026-11-19T09:00:12Z', content: '{"conversationId":"sub-completion-1234","status":"finished"}' },
+        {
+          type: 'GENERIC',
+          created_at: '2026-11-19T09:00:15.123Z',
+          content: `${header}Created the following subagent:\n{"conversationId":"sub-valid-1234","logAbsoluteUri":"file:///C:/finished/transcript.jsonl"}`,
+        },
+        { type: 'GENERIC', created_at: '2026-11-19T09:00:17Z', content: launch('sub-valid-1234') },
+        { type: 'GENERIC', content: `Created At: 2026-11-19T09:00:14\n${launch('sub-naive-1234')}` },
+        { type: 'GENERIC', content: `Created At: 2026-11-19T09:00:09Z\n${launch('sub-early-1234')}` },
+        { type: 'GENERIC', content: launch('sub-no-time-1234') },
+        { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'scout' } }] },
+        { type: 'GENERIC', timestamp: '2026-11-19T09:00:22Z', content: launch('sub-no-dispatch-1234') },
+      ].map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+
+      const transcript = await parseTranscript(transcriptPath, tmp);
+      assert.deepEqual(transcript.agents.map(({ agentId, startTime }) => [agentId, startTime.toISOString()]), [
+        ['sub-valid-1234', '2026-11-19T09:00:15.123Z'],
+        ['sub-naive-1234', createdAt],
+        ['sub-early-1234', createdAt],
+        ['sub-no-time-1234', createdAt],
+        ['sub-no-dispatch-1234', '2026-11-19T09:00:22.000Z'],
+      ]);
+      assert.equal(transcript.tools[0].status, 'completed');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('parseTranscript replays a same-version cursor written before subagent launch times were parsed', async () => {
+    const tmp = makeTmpDir('agy-hud-tx-launch-cursor-');
+    try {
+      const transcriptPath = path.join(tmp, 'transcript.jsonl');
+      const at = '2026-11-19T09:00:00.000Z';
+      const launch = '2026-11-19T09:00:05.000Z';
+      fs.writeFileSync(transcriptPath, [
+        { type: 'PLANNER_RESPONSE', created_at: at, tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'scout' } }] },
+        { type: 'GENERIC', created_at: launch, status: 'DONE', content: 'Launched subagent conversationId: sub-legacy-1234' },
+      ].map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+
+      await parseTranscript(transcriptPath, tmp);
+      const cursorDir = path.join(tmp, 'transcript-cursors');
+      const cursorFile = path.join(cursorDir, fs.readdirSync(cursorDir)[0]);
+      const oldCursor = JSON.parse(fs.readFileSync(cursorFile, 'utf8'));
+      delete oldCursor.parserVersion;
+      oldCursor.state.agents[0][1].startTime = at;
+      fs.writeFileSync(cursorFile, JSON.stringify(oldCursor));
+
+      const replayed = await parseTranscript(transcriptPath, tmp);
+      assert.equal(replayed.agents[0].startTime.toISOString(), launch);
+      const cursor = JSON.parse(fs.readFileSync(cursorFile, 'utf8'));
+      assert.equal(cursor.version, oldCursor.version);
+      assert.equal(cursor.offset, oldCursor.offset);
+      assert.ok(cursor.parserVersion);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('an Antigravity launch failure does not consume the next subagent’s ID or time', async () => {
+    const tmp = makeTmpDir('agy-hud-tx-launch-error-');
+    try {
+      const transcriptPath = path.join(tmp, 'transcript.jsonl');
+      const write = (...rows) => fs.appendFileSync(transcriptPath, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+      const spawn = (Role) => ({ name: 'invoke_subagent', args: { TypeName: 'scout', Role } });
+      write({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-19T09:00:00Z',
+        tool_calls: [spawn('failed scan'), { name: 'read_file', args: { Path: '/tmp/example' } }, spawn('active scan')],
+      });
+      await parseTranscript(transcriptPath, tmp);
+      write(
+        { type: 'GENERIC', status: 'ERROR', created_at: '2026-11-19T09:00:03Z', content: 'Agent creation failed' },
+        { type: 'GENERIC', status: 'DONE', created_at: '2026-11-19T09:00:04Z', content: 'Showing lines 1 to 1\n1: result' },
+        { type: 'GENERIC', status: 'DONE', created_at: '2026-11-19T09:00:05Z', content: 'Launched subagent conversationId: sub-after-failure' },
+      );
+
+      const data = await parseTranscript(transcriptPath, tmp);
+      assert.deepEqual(data.agents.filter(({ status }) => status === 'running').map(({ description, agentId, startTime }) =>
+        [description, agentId, startTime.toISOString()]), [['active scan', 'sub-after-failure', '2026-11-19T09:00:05.000Z']]);
+      assert.equal(data.tools[0].status, 'completed');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('legacy launch receipts tolerate CRLF headers, wrapped labels, and a background notice', async () => {
+    const tmp = makeTmpDir('agy-hud-tx-legacy-launch-format-');
+    try {
+      const transcriptPath = path.join(tmp, 'transcript.jsonl');
+      const receipts = [
+        ['sub-crlf-header', ' 	\r\n  Created At: 2026-11-19T17:00:10+08:00\r\nCreated the following subagent:\r\n{"conversationId":"sub-crlf-header"}'],
+        ['sub-wrapped-id', 'Created At: 2026-11-19T17:00:10+08:00\nLaunched subagent\n  conversationId: sub-wrapped-id'],
+        ['sub-background-notice', 'Created At: 2026-11-19T17:00:10+08:00\nCreated the following subagent:\n{\n"conversationId":"sub-background-notice"\n}\n\nSubagent is running in the background.'],
+      ];
+      fs.writeFileSync(transcriptPath, receipts.flatMap(([id, content]) => [
+        { type: 'PLANNER_RESPONSE', created_at: '2026-11-19T09:00:00Z', tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'scout' } }] },
+        { type: 'GENERIC', status: 'DONE', content },
+        { type: 'SYSTEM_MESSAGE', created_at: '2026-11-19T09:00:14Z', content: `Subagent ${id} has gone idle.` },
+      ]).map((row) => JSON.stringify(row)).join('\n') + '\n');
+
+      const data = await parseTranscript(transcriptPath, tmp);
+      assert.deepEqual(data.agents.map(({ agentId, status, startTime }) => [agentId, status, startTime.toISOString()]),
+        receipts.map(([id]) => [id, 'completed', '2026-11-19T09:00:10.000Z']));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('mixed MCP and spawn results keep MCP conversation IDs out of subagent timing', async () => {
+    const tmp = makeTmpDir('agy-hud-tx-mixed-launch-');
+    try {
+      const transcriptPath = path.join(tmp, 'transcript.jsonl');
+      const root = { type: 'PLANNER_RESPONSE', created_at: '2026-11-19T09:00:00Z' };
+      const results = [
+        { type: 'GENERIC', status: 'DONE', created_at: '2026-11-19T09:00:01Z', content: '{"conversationId":"id-mcp-bare"}' },
+        {
+          type: 'GENERIC', status: 'DONE', created_at: '2026-11-19T09:00:02Z',
+          content: '{"conversationId":"id-mcp-response","message":"status retrieved"}',
+        },
+        { type: 'GENERIC', status: 'DONE', created_at: '2026-11-19T09:00:05Z', content: '{"conversationId":"sub-real-1234"}' },
+      ];
+      fs.writeFileSync(transcriptPath, [
+        {
+          ...root,
+          tool_calls: [
+            { name: 'call_mcp_tool', args: { ServerName: 'mcp' } },
+            { name: 'call_mcp_tool', args: { ServerName: 'mcp' } },
+            { name: 'invoke_subagent', args: { TypeName: 'scout' } },
+          ],
+        },
+        ...results,
+      ].map((row) => JSON.stringify(row)).join('\n') + '\n');
+
+      const data = await parseTranscript(transcriptPath, tmp);
+      assert.equal(data.agents[0].agentId, 'sub-real-1234');
+      assert.equal(data.agents[0].startTime.toISOString(), '2026-11-19T09:00:05.000Z');
+      assert.deepEqual(data.tools.map(({ endTime }) => endTime.toISOString()), [
+        '2026-11-19T09:00:01.000Z', '2026-11-19T09:00:02.000Z',
+      ]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   test('readSubagentDetails stops early for PLANNER_RESPONSE (model+effort, max 2 followups, max 200 lines)', async () => {
     const tmp = makeTmpDir('agy-hud-subagent-early-');
     try {
@@ -575,6 +781,7 @@ describe('transcript / subagents & cursors', () => {
       const afterReopen = await parseTranscript(transcriptPath, dataDir);
       assert.equal(afterReopen.agents[0].status, 'running', 'send_message must reopen completed subagent back to running');
       assert.equal(afterReopen.agents[0].endTime, undefined);
+      assert.equal(afterReopen.agents[0].startTime.toISOString(), '2026-11-19T09:00:01.000Z');
       assert.equal(afterReopen.tools.length, 1);
       assert.equal(afterReopen.tools[0].name, 'send_message');
       assert.equal(afterReopen.tools[0].status, 'completed');
@@ -732,64 +939,61 @@ describe('transcript / subagents & cursors', () => {
     assert.equal(crossGroupAgents[1].status, 'running', 'unmatched task B must not consume matched task A surplus terminal count');
   });
 
-  test('send_message returning ERROR rolls back reopened agent status and preserves prior endTime across incremental parses', async () => {
-    const tmp = makeTmpDir('agy-hud-tx-reopen-err-');
-    try {
-      const dataDir = path.join(tmp, 'data');
-      const transcriptPath = path.join(tmp, 'transcript.jsonl');
-      const prevEndIso = '2026-11-19T09:00:10.000Z';
-
-      fs.writeFileSync(
-        transcriptPath,
-        [
-          JSON.stringify({
-            type: 'PLANNER_RESPONSE',
-            timestamp: '2026-11-19T09:00:00.000Z',
+  const launchTime = '2026-11-19T09:00:01.000Z';
+  for (const [title, timestamp, replay, status] of [
+    ['a timestamped duplicate launch receipt does not consume the pending send_message error', launchTime, true, 'ERROR'],
+    ['a timestamp-free duplicate launch receipt does not consume the pending send_message error', undefined, true, 'ERROR'],
+    ['a canceled send_message rolls back an optimistic subagent reopen', launchTime, false, 'CANCELED'],
+  ]) {
+    test(title, async () => {
+      const tmp = makeTmpDir('agy-hud-tx-reopen-err-');
+      try {
+        const transcriptPath = path.join(tmp, 'transcript.jsonl');
+        const dispatchTime = '2026-11-19T09:00:00.000Z';
+        const prevEndTime = '2026-11-19T09:00:10.000Z';
+        const id = 'sub-rollback-5566';
+        const receipt = { type: 'GENERIC', timestamp, content: JSON.stringify({ conversationId: id }) };
+        const write = (...rows) => fs.appendFileSync(transcriptPath, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+        write(
+          {
+            type: 'PLANNER_RESPONSE', timestamp: dispatchTime,
             tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'coder', Role: 'fix' } }],
-          }),
-          JSON.stringify({
-            type: 'GENERIC',
-            timestamp: '2026-11-19T09:00:01.000Z',
-            content: '{"conversationId":"sub-rollback-5566"}',
-          }),
-          JSON.stringify({
-            type: 'SYSTEM_MESSAGE',
-            timestamp: prevEndIso,
-            content: 'Subagent sub-rollback-5566 has gone idle.',
-          }),
-          JSON.stringify({
-            type: 'PLANNER_RESPONSE',
-            timestamp: '2026-11-19T09:00:20.000Z',
-            tool_calls: [{ name: 'send_message', args: { Recipient: 'sub-rollback-5566', Message: 'retry' } }],
-          }),
-        ].join('\n') + '\n',
-      );
+          },
+          receipt,
+          { type: 'SYSTEM_MESSAGE', timestamp: prevEndTime, content: `Subagent ${id} has gone idle.` },
+          {
+            type: 'PLANNER_RESPONSE', timestamp: '2026-11-19T09:00:12.000Z',
+            tool_calls: [{ name: 'call_mcp_tool', args: { ServerName: 'lookup' } }],
+          },
+          { type: 'GENERIC', content: receipt.content },
+          {
+            type: 'PLANNER_RESPONSE', timestamp: '2026-11-19T09:00:20.000Z',
+            tool_calls: [{ name: 'send_message', args: { Recipient: id, Message: 'retry' } }],
+          },
+        );
 
-      // Cursor saved while send_message is in flight (agent optimistically reopened to running)
-      const midParse = await parseTranscript(transcriptPath, dataDir);
-      assert.equal(midParse.agents[0].status, 'running');
-      assert.equal(midParse.agents[0].endTime, undefined);
+        const midParse = await parseTranscript(transcriptPath, tmp);
+        assert.equal(midParse.agents[0].status, 'running');
+        assert.equal(midParse.agents[0].endTime, undefined);
+        assert.deepEqual(midParse.tools.map(({ name, status }) => [name, status]), [
+          ['call_mcp_tool', 'completed'], ['send_message', 'running'],
+        ]);
 
-      // send_message fails with ERROR in next incremental read
-      fs.appendFileSync(
-        transcriptPath,
-        `${JSON.stringify({
-          type: 'GENERIC',
-          timestamp: '2026-11-19T09:00:22.000Z',
-          status: 'ERROR',
-          content: 'Recipient subagent is unavailable',
-        })}\n`,
-      );
+        write(
+          ...(replay ? [receipt] : []),
+          { type: 'GENERIC', timestamp: '2026-11-19T09:00:22.000Z', status, content: 'Recipient subagent is unavailable' },
+        );
 
-      const rolledBack = await parseTranscript(transcriptPath, dataDir);
-      assert.equal(rolledBack.tools[0].name, 'send_message');
-      assert.equal(rolledBack.tools[0].status, 'error');
-      assert.equal(rolledBack.agents[0].status, 'completed', 'ERROR response must roll back reopened agent to completed');
-      assert.equal(rolledBack.agents[0].endTime?.toISOString(), prevEndIso, 'rollback must restore previous endTime');
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
+        const rolledBack = await parseTranscript(transcriptPath, tmp);
+        assert.equal(rolledBack.tools.find((tool) => tool.name === 'send_message')?.status, 'error');
+        assert.equal(rolledBack.agents[0].status, 'completed');
+        assert.equal(rolledBack.agents[0].endTime?.toISOString(), prevEndTime);
+        assert.equal(rolledBack.agents[0].startTime.toISOString(), timestamp ?? dispatchTime);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+  }
 
   test('Parser.addAgent never evicts running subagents past AGENTS_KEPT=10, evicts only oldest completed entries, and renderStdin only reads efforts for running subagents', async () => {
     const tmp = makeTmpDir('agy-hud-tx-keep-running-');

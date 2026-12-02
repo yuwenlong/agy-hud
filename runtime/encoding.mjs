@@ -16,12 +16,16 @@ export function readWindowsCodepage(env = process.env) {
 export function detectUnicodeSupport(opts = {}) {
   const env = opts.env || process.env;
   const platform = opts.platform || process.platform;
-  const readCodepage = opts.readCodepage || (() => readWindowsCodepage(env));
 
   if (env.AGY_HUD_FORCE_ASCII === '1') return false;
   if (env.AGY_HUD_FORCE_UNICODE === '1') return true;
 
+  const sessionUnicode = opts.ignorePtySession ? undefined : env.AGY_HUD_PTY_UNICODE;
+  if (sessionUnicode === '1' || sessionUnicode === '0') return sessionUnicode === '1';
+
   if (platform === 'win32') {
+    if (env.WT_SESSION?.trim()) return true;
+    const readCodepage = opts.readCodepage || (() => readWindowsCodepage(env));
     return readCodepage() === '65001';
   }
 

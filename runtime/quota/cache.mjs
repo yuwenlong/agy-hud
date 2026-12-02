@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveAntigravityPath } from '../paths.mjs';
-import { mergeQuotaWindows } from './models.mjs';
+import { isQuotaImageModel, isWeeklyDisablement, mergeQuotaWindows, modelProviderKey, pruneExpiredWindows } from './models.mjs';
 
 export const CACHE_VERSION = 3;
 export const MAX_CACHE_FRESH_MS = 30 * 1000;
@@ -94,17 +94,33 @@ function isFutureOrUnboundedWindow(win, now) {
   return !Number.isFinite(t) || t > now;
 }
 
+function withoutLegacyImageQuota(providerQuota, models) {
+  const google = providerQuota?.google;
+  if (!isWeeklyDisablement(google) || Number.isFinite(google.weekly.observedAt)) return providerQuota;
+
+  const googleModels = models.filter((model) => modelProviderKey(model) === 'google');
+  const weeklyReset = Date.parse(google.weekly.resetTime);
+  const matchesImage = googleModels.some((model) => model.window === 'weekly' && model.remainingFraction === 0 &&
+    Date.parse(model.resetTime) === weeklyReset);
+  if (!matchesImage || !googleModels.every(isQuotaImageModel)) return providerQuota;
+
+  // v3 could manufacture both Google windows from the image model's standalone weekly quota.
+  const { google: _imageQuota, ...otherProviders } = providerQuota;
+  return otherProviders;
+}
+
 function mergeProviderQuotaCache(previousPq, incomingPq, now) {
   if (!previousPq && !incomingPq) return null;
   const merged = {};
   for (const key of ['google', 'claude', 'argon']) {
-    const prevGroup = previousPq?.[key];
+    const previous = previousPq?.[key];
     const incGroup = incomingPq?.[key];
-    if (!prevGroup && !incGroup) continue;
+    if (!previous && !incGroup) continue;
+    const prevGroup = pruneExpiredWindows(previous, now, incGroup?.weekly);
     const nextGroup = {};
     for (const winKey of ['fiveHour', 'weekly']) {
       const incWin = isFutureOrUnboundedWindow(incGroup?.[winKey], now) ? incGroup[winKey] : null;
-      const prevWin = isFutureOrUnboundedWindow(prevGroup?.[winKey], now) ? prevGroup[winKey] : null;
+      const prevWin = prevGroup[winKey];
       let chosen = incWin || prevWin;
       if (
         prevWin &&
@@ -161,7 +177,7 @@ export function writeCache(data, tokenOrAccessToken, tier = null, accountEmail =
   const merged = mergeQuotaWindows(data, previousData, now).map((m) => sanitizeModelTopLevelReset(m, now));
 
   const incomingProviderQuota = providerQuota || data?.providerQuota || null;
-  const previousProviderQuota = sameIdentity && previousRaw?.providerQuota ? previousRaw.providerQuota : null;
+  const previousProviderQuota = sameIdentity ? withoutLegacyImageQuota(previousRaw.providerQuota, previousData) : null;
   const resolvedProviderQuota = mergeProviderQuotaCache(previousProviderQuota, incomingProviderQuota, now);
 
   let earliest = Infinity;

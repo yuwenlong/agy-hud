@@ -1,17 +1,11 @@
 import type { AgyModelQuota, AgyQuotaProbe, AgyQuotaWindow } from '../types.ts';
-import { classifyQuotaProvider, isAgyImageModel, type AgyProviderKey } from '../agy-quota.ts';
+import { classifyQuotaProvider, getLegacyModelQuotaWindow, isAgyImageModel, type AgyProviderKey } from '../agy-quota.ts';
 import { t } from '../i18n/index.ts';
 import { sanitizeDisplayText } from '../utils/sanitize.ts';
 import type { Frame } from './frame.ts';
 import { textWidth, truncateTextToWidth } from './ansi.ts';
 import { cyan, dim, getQuotaColor, label as labelColor, remainingQuotaBar, RESET, truncateTwoDecimals, warning } from './colors.ts';
 import { formatResetTime, wallClock } from './time.ts';
-
-const FIVE_HOUR_THRESHOLD_MS = 12 * 60 * 60 * 1000;
-
-function formatQuotaPctNum(remainingFraction: number): number {
-  return truncateTwoDecimals(remainingFraction * 100);
-}
 
 function simplifyModelName(name: string): string {
   const rules: Array<[RegExp, (...m: string[]) => string]> = [
@@ -107,22 +101,31 @@ function ruleBar(f: Frame, targetChars: number): string {
 interface QuotaItemOptions {
   barWidth?: number;
   padTime?: boolean;
+  roundPercent?: boolean;
 }
 
 function renderQuotaItem(
   f: Frame,
   name: string,
-  remainingFraction: number,
-  resetTime: string | null | undefined,
+  window: AgyQuotaWindow | null,
   nameWidth: number,
   options: QuotaItemOptions = {},
 ): string {
-  const { barWidth = 6, padTime = true } = options;
+  const { barWidth = 6, padTime = true, roundPercent = false } = options;
   const colors = f.config.colors;
-  const remainingPct = formatQuotaPctNum(remainingFraction);
+  const namePart = cyan(truncateAndPad(sanitizeDisplayText(name), nameWidth, f.unicode));
+  if (!window) {
+    const value = labelColor('--'.padStart(7), colors);
+    return `${namePart}${' '.repeat(barWidth + 2)}${value}${padTime ? ' '.repeat(10) : ''}`;
+  }
+
+  const { remainingFraction, resetTime } = window;
+  const rawPercent = remainingFraction * 100;
+  const remainingPct = roundPercent && Number.isFinite(rawPercent)
+    ? Math.min(100, Math.max(0, rawPercent))
+    : truncateTwoDecimals(rawPercent);
   const usedPct = 100 - remainingPct;
   const color = getQuotaColor(usedPct, colors, null);
-  const namePart = cyan(truncateAndPad(sanitizeDisplayText(name), nameWidth, f.unicode));
   const bar = remainingQuotaBar(remainingPct, usedPct, barWidth, colors, null, f.unicode);
   const pctStr = `${remainingPct.toFixed(2)}%`.padStart(7, ' ');
   // 满额窗口服务端返回的 resetTime 是 now+窗口长度（每次刷新都滑动），不含真实倒计时；
@@ -136,6 +139,8 @@ function renderQuotaItem(
 
 function renderProviderTable(f: Frame, probe: AgyQuotaProbe): string[] {
   const now = f.now;
+  const recovered: AgyQuotaWindow = { remainingFraction: 1, resetTime: null };
+  const windowKeys = ['fiveHour', 'weekly'] as const;
   const buckets: Record<'Google' | 'Claude' | 'Argon', { fiveHour: AgyQuotaWindow | null; weekly: AgyQuotaWindow | null }> = {
     Google: { fiveHour: null, weekly: null },
     Claude: { fiveHour: null, weekly: null },
@@ -147,41 +152,45 @@ function renderProviderTable(f: Frame, probe: AgyQuotaProbe): string[] {
     const providerKey = classifyQuotaProvider(q.id, q.displayName, q.modelProvider);
     const key = providerKey ? TABLE_BUCKET_KEYS[providerKey] : null;
     if (!key) continue;
+    const bucket = buckets[key];
 
-    if (isNonExpired(q.windows?.fiveHour, now)) {
-      const cur = buckets[key].fiveHour;
-      const w = q.windows!.fiveHour!;
-      if (!cur || (w.observedAt ?? 0) > (cur.observedAt ?? 0) || ((w.observedAt ?? 0) === (cur.observedAt ?? 0) && w.remainingFraction < cur.remainingFraction)) {
-        buckets[key].fiveHour = w;
+    for (const winKey of windowKeys) {
+      const win = q.windows?.[winKey];
+      if (!win) continue;
+      if (!isNonExpired(win, now)) {
+        if (key !== 'Argon') bucket[winKey] ??= recovered;
+        continue;
+      }
+      const cur = bucket[winKey];
+      const observedAt = win.observedAt ?? 0;
+      const currentObservedAt = cur?.observedAt ?? 0;
+      if (!cur || cur === recovered || observedAt > currentObservedAt || (observedAt === currentObservedAt && win.remainingFraction < cur.remainingFraction)) {
+        bucket[winKey] = win;
       }
     }
-    if (isNonExpired(q.windows?.weekly, now)) {
-      const cur = buckets[key].weekly;
-      const w = q.windows!.weekly!;
-      if (!cur || (w.observedAt ?? 0) > (cur.observedAt ?? 0) || ((w.observedAt ?? 0) === (cur.observedAt ?? 0) && w.remainingFraction < cur.remainingFraction)) {
-        buckets[key].weekly = w;
-      }
-    }
-    if (q.resetTime && !q.windows?.fiveHour && !q.windows?.weekly) {
-      const ms = Date.parse(q.resetTime) - now;
-      if (Number.isFinite(ms) && ms > 0) {
-        const winKey = ms < FIVE_HOUR_THRESHOLD_MS ? 'fiveHour' : 'weekly';
-        const cur = buckets[key][winKey];
-        if (!cur || q.remainingFraction < cur.remainingFraction) {
-          buckets[key][winKey] = { remainingFraction: q.remainingFraction, resetTime: q.resetTime };
+    const legacy = getLegacyModelQuotaWindow(q, now);
+    if (legacy) {
+      const { key: winKey, quota } = legacy;
+      if (isNonExpired(quota, now)) {
+        const cur = bucket[winKey];
+        if (!cur || cur === recovered || quota.remainingFraction < cur.remainingFraction) {
+          bucket[winKey] = quota;
         }
+      } else if (key !== 'Argon') {
+        bucket[winKey] ??= recovered;
       }
     }
   }
 
-  const pq = probe.providerQuota;
-  if (pq) {
-    if (isNonExpired(pq.google?.fiveHour, now)) buckets.Google.fiveHour = pq.google!.fiveHour!;
-    if (isNonExpired(pq.google?.weekly, now)) buckets.Google.weekly = pq.google!.weekly!;
-    if (isNonExpired(pq.claude?.fiveHour, now)) buckets.Claude.fiveHour = pq.claude!.fiveHour!;
-    if (isNonExpired(pq.claude?.weekly, now)) buckets.Claude.weekly = pq.claude!.weekly!;
-    if (isNonExpired(pq.argon?.fiveHour, now)) buckets.Argon.fiveHour = pq.argon!.fiveHour!;
-    if (isNonExpired(pq.argon?.weekly, now)) buckets.Argon.weekly = pq.argon!.weekly!;
+  for (const provider of ['google', 'claude', 'argon'] as const) {
+    const group = probe.providerQuota?.[provider];
+    if (!group) continue;
+    const bucket = buckets[TABLE_BUCKET_KEYS[provider]];
+    for (const winKey of windowKeys) {
+      const win = group[winKey];
+      if (isNonExpired(win, now)) bucket[winKey] = win;
+      else if (win && provider !== 'argon') bucket[winKey] ??= recovered;
+    }
   }
 
   let nameWidth = 11;
@@ -206,7 +215,7 @@ function renderProviderTable(f: Frame, probe: AgyQuotaProbe): string[] {
 
   const vbar = f.unicode ? '│' : '|';
   const item = (lbl: string, w: AgyQuotaWindow | null, padTime: boolean) =>
-    renderQuotaItem(f, lbl, w?.remainingFraction ?? 1, w?.resetTime ?? null, nameWidth, { barWidth, padTime });
+    renderQuotaItem(f, lbl, w, nameWidth, { barWidth, padTime, roundPercent: true });
 
   const pairs: Array<[string, AgyQuotaWindow | null, string, AgyQuotaWindow | null]> = [
     ['Google 5h', buckets.Google.fiveHour, 'Claude 5h', buckets.Claude.fiveHour],
@@ -255,7 +264,7 @@ function renderModelsTable(f: Frame, probe: AgyQuotaProbe): string[] {
   }
   const renderModel = (q: AgyModelQuota, padTime: boolean) => {
     const crit = pickCriticalWindow(q, f.now);
-    return renderQuotaItem(f, simplifyModelName(q.displayName || q.id), crit.remainingFraction, crit.resetTime, nameWidth, { padTime });
+    return renderQuotaItem(f, simplifyModelName(q.displayName || q.id), crit, nameWidth, { padTime });
   };
   const vbar = f.unicode ? '│' : '|';
   const targetRuleWidth = twoColumn ? 2 * nameWidth + 53 : nameWidth + 25;
@@ -301,7 +310,7 @@ function renderCompactBars(f: Frame, probe: AgyQuotaProbe): string[] {
       }
     }
     const items = [...familyMap.values()].map(({ name, remainingFraction }) => {
-      const pct = formatQuotaPctNum(remainingFraction);
+      const pct = truncateTwoDecimals(remainingFraction * 100);
       const bar = remainingQuotaBar(pct, 100 - pct, 3, f.config.colors, null, f.unicode);
       return `${cyan(sanitizeDisplayText(name))}${bar}`;
     });
