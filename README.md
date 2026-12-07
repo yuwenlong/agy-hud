@@ -9,6 +9,8 @@
 
 [简体中文](./README_zh.md) | [Architecture](./ARCHITECTURE.md)
 
+Community link · [LINUX DO](https://linux.do/)
+
 ---
 
 ## Requirements
