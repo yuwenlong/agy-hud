@@ -304,50 +304,66 @@ export function parseQuotaSummary(data, observedAt) {
   const result = { google: {}, claude: {}, argon: {} };
   const observation = Number.isFinite(observedAt) ? { observedAt } : {};
   let hasAny = false;
+  const isArgonBucketId = (idLower) => idLower.includes('argon') && !idLower.includes('orchestrator');
   for (const group of groups) {
     if (!group || !Array.isArray(group.buckets)) continue;
     const buckets = group.buckets;
     const displayName = (group.displayName || group.groupName || '').toLowerCase();
-    const hasArgonBucket = buckets.some((b) => b && typeof b.bucketId === 'string' && b.bucketId.includes('argon'));
-    const hasGeminiBucket = buckets.some((b) => b && typeof b.bucketId === 'string' && b.bucketId.startsWith('gemini-') && !b.bucketId.includes('argon'));
-    const has3pBucket = buckets.some((b) => b && typeof b.bucketId === 'string' && b.bucketId.startsWith('3p-'));
-    let target = null;
-    if (displayName.includes('argon') || hasArgonBucket) target = 'argon';
-    else if (displayName.includes('gemini') || displayName.includes('google') || hasGeminiBucket) target = 'google';
-    else if (displayName.includes('claude') || displayName.includes('gpt') || displayName.includes('3p') || displayName.includes('third') || has3pBucket) target = 'claude';
+    const hasArgonBucket = buckets.some((b) => b && typeof b.bucketId === 'string' && isArgonBucketId(b.bucketId.toLowerCase()));
+    const hasOrchestratorBucket = buckets.some((b) => b && typeof b.bucketId === 'string' && b.bucketId.toLowerCase().includes('orchestrator'));
+    const hasGeminiBucket = buckets.some((b) => {
+      if (!b || typeof b.bucketId !== 'string') return false;
+      const idLower = b.bucketId.toLowerCase();
+      return idLower.startsWith('gemini-') && !isArgonBucketId(idLower);
+    });
+    const has3pBucket = buckets.some((b) => b && typeof b.bucketId === 'string' && b.bucketId.toLowerCase().startsWith('3p-'));
+    const isArgonGroupName = displayName.includes('argon') && !displayName.includes('orchestrator');
+    let defaultTarget = null;
+    if (!hasGeminiBucket && !has3pBucket && !hasOrchestratorBucket && (isArgonGroupName || hasArgonBucket)) defaultTarget = 'argon';
+    else if (displayName.includes('gemini') || displayName.includes('google') || displayName.includes('orchestrator') || hasGeminiBucket || hasOrchestratorBucket) defaultTarget = 'google';
+    else if (displayName.includes('claude') || displayName.includes('gpt') || displayName.includes('3p') || displayName.includes('third') || has3pBucket) defaultTarget = 'claude';
     else continue;
 
+    const isMixedWithArgon = (hasGeminiBucket || hasOrchestratorBucket || has3pBucket) && hasArgonBucket;
+
     for (const b of buckets) {
-      if (b?.disabled === true) {
+      if (!b) continue;
+      const bucketId = typeof b.bucketId === 'string' ? b.bucketId : '';
+      const bucketIdLower = bucketId.toLowerCase();
+      const bucketTarget = (isMixedWithArgon && isArgonBucketId(bucketIdLower)) ? 'argon' : defaultTarget;
+      const windowLower = String(b.window || b.refreshWindowLabel || '').toLowerCase();
+      const winType = (windowLower === 'weekly' || bucketIdLower.includes('weekly'))
+        ? 'weekly'
+        : (windowLower === '5h' || bucketIdLower.includes('5h') || bucketIdLower.includes('fivehour')) ? 'fiveHour' : null;
+      if (!winType) continue;
+
+      if (b.disabled === true) {
         // disabled 桶表明该窗口当前不适用（例如周额度耗尽时 5h 窗口停用）：
         // 保留为「100% 且无倒计时」占位，避免渲染出并不存在的重置时间
-        const bucketId = b.bucketId || '';
-        const windowRaw = b.window || b.refreshWindowLabel || '';
-        const winType = (windowRaw === 'weekly' || bucketId.includes('weekly'))
-          ? 'weekly'
-          : (windowRaw === '5h' || bucketId.includes('5h') || bucketId.includes('fiveHour')) ? 'fiveHour' : null;
-        if (winType && !result[target][winType]) {
-          result[target][winType] = { remainingFraction: 1, resetTime: null, disabled: true, ...observation };
+        if (!result[bucketTarget][winType]) {
+          result[bucketTarget][winType] = { remainingFraction: 1, resetTime: null, disabled: true, ...observation };
           hasAny = true;
         }
         continue;
       }
-      if (!b || typeof b.resetTime !== 'string') continue;
-      const ts = Date.parse(b.resetTime);
+      const hasNoResetTime = b.resetTime === undefined || b.resetTime === null || b.resetTime === '';
+      const ts = typeof b.resetTime === 'string' && b.resetTime !== '' ? Date.parse(b.resetTime) : Number.NaN;
+      // Proto3 在满额时可能省略 resetTime 或填 Unix 零点，视为合法确认满额桶（不覆盖同组已存在的 < 1 桶）
+      if (b.remainingFraction === 1 && (hasNoResetTime || ts === 0)) {
+        if (!result[bucketTarget][winType]) {
+          result[bucketTarget][winType] = { remainingFraction: 1, resetTime: null, ...observation };
+          hasAny = true;
+        }
+        continue;
+      }
       if (!Number.isFinite(ts)) continue;
-      const bucketId = b.bucketId || '';
-      const windowRaw = b.window || b.refreshWindowLabel || '';
-      let winType = null;
-      if (windowRaw === 'weekly' || bucketId.includes('weekly')) winType = 'weekly';
-      else if (windowRaw === '5h' || bucketId.includes('5h') || bucketId.includes('fiveHour')) winType = 'fiveHour';
-      else continue;
       let rf = typeof b.remainingFraction === 'number' ? b.remainingFraction : 0;
       if (!Number.isFinite(rf) || rf < 0) rf = 0;
       if (rf > 1) rf = 1;
 
-      const existing = result[target][winType];
+      const existing = result[bucketTarget][winType];
       if (!existing || rf < existing.remainingFraction) {
-        result[target][winType] = { remainingFraction: rf, resetTime: b.resetTime, ...observation };
+        result[bucketTarget][winType] = { remainingFraction: rf, resetTime: b.resetTime, ...observation };
         hasAny = true;
       }
     }
@@ -384,12 +400,23 @@ export function enrichModelsWithQuotaSummary(models, summary) {
 }
 
 /**
- * provider 组级配额以模型级 quotaInfo 为准：agy 自身的 /usage 读的就是模型级窗口，
- * 而 retrieveUserQuotaSummary / aicode 都可能返回过期快照（例如周额度已耗尽却仍报 100%）。
- * 两者冲突时取更紧缺者，避免把已经用尽的配额显示成满额。
+ * 合并服务端 provider 摘要与模型级配额窗口：
+ * - 先过滤已过期（resetTime <= now）的摘要与模型窗口；
+ * - 正常情况下保持未过期的服务端权威摘要优先（含 disabled: true 停用窗口）；
+ * - 若摘要缺席、已过期，或摘要为非停用满额（100%）而模型级窗口存在未过期的真实消耗（< 1），
+ *   则采用更紧缺的模型级窗口；若同 provider 摘要已被实测模型证实为伪满额旧池，
+ *   则同时拒收该摘要里缺席模型窗口的连带假 100%，避免在原生 stdin.quota 到达前显示虚假满额。
  */
 export function backfillProviderQuotaFromModels(models, summary, now = Date.now()) {
   const list = Array.isArray(models) ? models : [];
+  const isLiveWindow = (win) => {
+    if (!win || typeof win.remainingFraction !== 'number' || !Number.isFinite(win.remainingFraction)) return false;
+    if (win.resetTime) {
+      const ts = Date.parse(win.resetTime);
+      if (Number.isFinite(ts) && ts <= now) return false;
+    }
+    return true;
+  };
   const out = {};
   for (const key of ['google', 'claude', 'argon']) {
     const fromSummary = summary?.[key] || null;
@@ -398,11 +425,7 @@ export function backfillProviderQuotaFromModels(models, summary, now = Date.now(
       if (isQuotaImageModel(m) || modelProviderKey(m) !== key) continue;
       for (const winKey of ['fiveHour', 'weekly']) {
         const win = m.windows?.[winKey];
-        if (!win || typeof win.remainingFraction !== 'number') continue;
-        if (win.resetTime) {
-          const ts = Date.parse(win.resetTime);
-          if (Number.isFinite(ts) && ts <= now) continue;
-        }
+        if (!isLiveWindow(win)) continue;
         const cur = fromModels[winKey];
         if (!cur || win.remainingFraction < cur.remainingFraction) {
           fromModels[winKey] = { ...win, resetTime: win.resetTime ?? null };
@@ -410,8 +433,29 @@ export function backfillProviderQuotaFromModels(models, summary, now = Date.now(
       }
     }
 
-    // 服务端摘要权威优先；只有该窗口缺席（例如 Gemini 组整体撤下）时才回退到模型级真实值
-    const pick = (winKey) => fromSummary?.[winKey] || fromModels[winKey] || null;
+    const isStaleFullSummary = (winKey) => {
+      const s = fromSummary?.[winKey];
+      const m = fromModels[winKey];
+      return Boolean(s && isLiveWindow(s) && !s.disabled && s.remainingFraction >= 1 && m && m.remainingFraction < 1);
+    };
+    const summaryContradictedByModels = isStaleFullSummary('fiveHour') || isStaleFullSummary('weekly');
+
+    const pick = (winKey) => {
+      const rawSum = fromSummary?.[winKey];
+      const fromSum = isLiveWindow(rawSum) ? rawSum : null;
+      const fromMod = fromModels[winKey] || null;
+      if (!fromSum) return fromMod;
+      if (!fromMod) {
+        if (!fromSum.disabled && fromSum.remainingFraction >= 1 && summaryContradictedByModels) {
+          return null;
+        }
+        return fromSum;
+      }
+      if (!fromSum.disabled && fromSum.remainingFraction >= 1 && fromMod.remainingFraction < 1) {
+        return fromMod;
+      }
+      return fromSum;
+    };
 
     const weekly = pick('weekly');
     const group = {};

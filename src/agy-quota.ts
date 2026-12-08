@@ -21,6 +21,7 @@ export function classifyQuotaProvider(
   modelProvider?: string | null,
 ): AgyProviderKey | null {
   const text = `${id ?? ''} ${displayName ?? ''}`;
+  if (/orchestrator/i.test(text)) return 'google';
   if (/argon/i.test(text)) return 'argon';
   if (modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(text)) return 'google';
   if (modelProvider === 'MODEL_PROVIDER_ANTHROPIC' || /claude|gpt/i.test(text)) return 'claude';
@@ -308,6 +309,7 @@ export function mergeAgyQuotaProbe(
 
 function matchProviderForModel(modelId: string, modelName: string): keyof AgyProviderQuotaSummary {
   const text = `${modelId} ${modelName}`.toLowerCase();
+  if (text.includes('orchestrator')) return 'google';
   if (text.includes('argon')) return 'argon';
   if (text.includes('claude') || text.includes('sonnet') || text.includes('opus') || text.includes('haiku') || text.includes('gpt')) return 'claude';
   return 'google';
@@ -332,6 +334,63 @@ function toResetDate(resetTime: string | null | undefined): Date | null {
 function toUsedPercent(remainingFraction: number): number {
   const clamped = Math.min(1, Math.max(0, remainingFraction));
   return Math.round((1 - clamped) * 100);
+}
+
+export function resolveProviderQuotaWindow(
+  summaryWin: AgyQuotaWindow | null | undefined,
+  modelWin: AgyQuotaWindow | null | undefined,
+  now = Date.now(),
+): AgyQuotaWindow | undefined {
+  const liveSummary = isNonExpiredWindow(summaryWin ?? undefined, now) ? (summaryWin ?? undefined) : undefined;
+  const liveModel = isNonExpiredWindow(modelWin ?? undefined, now) ? (modelWin ?? undefined) : undefined;
+  if (!liveSummary) return liveModel;
+  if (!liveModel) return liveSummary;
+
+  const isNativeConfirmedFull = liveSummary.disabled === false && !liveSummary.resetTime;
+  const isSuspiciousFull = liveSummary.disabled !== true && !isNativeConfirmedFull && liveSummary.remainingFraction >= 1;
+  const hasRealModelConsumption = !liveModel.disabled && liveModel.remainingFraction < 1;
+  if (isSuspiciousFull && hasRealModelConsumption) {
+    const modelResetMs = parseResetMs(liveModel.resetTime);
+    const crossedModelReset = typeof liveSummary.observedAt === 'number'
+      && Number.isFinite(liveSummary.observedAt)
+      && modelResetMs !== null
+      && liveSummary.observedAt >= modelResetMs;
+    if (!crossedModelReset) {
+      return liveModel;
+    }
+  }
+  return liveSummary;
+}
+
+function getModelWindow(
+  model: AgyModelQuota | undefined,
+  winKey: keyof AgyProviderWindows,
+  now: number,
+): AgyQuotaWindow | undefined {
+  if (!model) return undefined;
+  const direct = model.windows?.[winKey];
+  if (direct) return direct;
+  const legacy = getLegacyModelQuotaWindow(model, now);
+  return legacy?.key === winKey ? legacy.quota : undefined;
+}
+
+function findTightestProviderModelWindow(
+  models: AgyModelQuota[],
+  provider: AgyProviderKey,
+  winKey: keyof AgyProviderWindows,
+  now: number,
+): AgyQuotaWindow | undefined {
+  let best: AgyQuotaWindow | undefined;
+  for (const model of models) {
+    if (!model || isAgyImageModel(model.id, model.displayName)) continue;
+    if (classifyQuotaProvider(model.id, model.displayName, model.modelProvider) !== provider) continue;
+    const win = getModelWindow(model, winKey, now);
+    if (!isNonExpiredWindow(win, now) || win.disabled || !Number.isFinite(win.remainingFraction)) continue;
+    if (!best || win.remainingFraction < best.remainingFraction) {
+      best = win;
+    }
+  }
+  return best;
 }
 
 /**
@@ -371,17 +430,21 @@ export function agyQuotaToUsageData(
 
   const sevenDayLabel = effectiveProviderKey === 'argon' ? 'Argon 7d' : undefined;
 
-  const fiveWin = isNonExpiredWindow(pq?.fiveHour, now)
-    ? pq.fiveHour
-    : isNonExpiredWindow(matchedModel?.windows?.fiveHour, now)
-      ? matchedModel.windows.fiveHour
-      : undefined;
+  const pickModelCandidate = (winKey: keyof AgyProviderWindows): AgyQuotaWindow | undefined => {
+    const matched = getModelWindow(matchedModel, winKey, now);
+    const liveMatched = isNonExpiredWindow(matched, now) ? matched : undefined;
+    if (liveMatched && !liveMatched.disabled && liveMatched.remainingFraction < 1) {
+      return liveMatched;
+    }
+    const providerBest = findTightestProviderModelWindow(probe.models ?? [], effectiveProviderKey, winKey, now);
+    if (providerBest && (!liveMatched || providerBest.remainingFraction < liveMatched.remainingFraction)) {
+      return providerBest;
+    }
+    return liveMatched;
+  };
 
-  const weekWin = isNonExpiredWindow(pq?.weekly, now)
-    ? pq.weekly
-    : isNonExpiredWindow(matchedModel?.windows?.weekly, now)
-      ? matchedModel.windows.weekly
-      : undefined;
+  const fiveWin = resolveProviderQuotaWindow(pq?.fiveHour, pickModelCandidate('fiveHour'), now);
+  const weekWin = resolveProviderQuotaWindow(pq?.weekly, pickModelCandidate('weekly'), now);
 
   if (!fiveWin && !weekWin) {
     const recoveredUsage = (): UsageData => ({

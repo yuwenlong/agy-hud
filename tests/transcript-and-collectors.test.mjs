@@ -1,5 +1,6 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -502,6 +503,544 @@ describe('transcript / Claude + Antigravity JSONL & incremental cursor resume', 
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('computes Antigravity transcriptOutputSpeed forward to first tool GENERIC (fixes 2772 tok/s bug, parallel tools, 0s skip, notice ignore)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-agy-speed-fwd-'));
+    try {
+      // 1. Real agy timeline replay (reproduces 2772 tok/s bug caused by backward diff against previous GENERIC)
+      const tx1 = path.join(tmp, 'replay.jsonl');
+      fs.writeFileSync(
+        tx1,
+        [
+          { type: 'GENERIC', created_at: '2026-12-08T07:52:58Z', status: 'DONE', content: 'prev tool output' },
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T07:52:59Z',
+            input_tokens: 1000,
+            output_tokens: 2772,
+            tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+          },
+          { type: 'GENERIC', created_at: '2026-12-08T07:53:18Z', status: 'DONE', content: 'Showing lines 1-10 of 10' },
+        ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      );
+      const r1 = await parseTranscript(tx1, path.join(tmp, 'data-1'));
+      assert.equal(r1.totalApiDurationMs, 19_000);
+      assert.ok(typeof r1.transcriptOutputSpeed === 'number');
+      assert.ok(Math.abs(r1.transcriptOutputSpeed - 2772 / 19) < 0.01, `expected ~145.89, got ${r1.transcriptOutputSpeed}`);
+
+      // 2. Parallel multi-tool calls settle only on the first following tool GENERIC
+      const tx2 = path.join(tmp, 'parallel.jsonl');
+      fs.writeFileSync(
+        tx2,
+        [
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:00Z',
+            input_tokens: 500,
+            output_tokens: 1000,
+            tool_calls: [
+              { name: 'read_file', args: { Path: '"/src/1.ts"' } },
+              { name: 'read_file', args: { Path: '"/src/2.ts"' } },
+              { name: 'read_file', args: { Path: '"/src/3.ts"' } },
+            ],
+          },
+          { type: 'GENERIC', created_at: '2026-12-08T10:00:10Z', status: 'DONE', content: 'tool 1 done' },
+          { type: 'GENERIC', created_at: '2026-12-08T10:00:10Z', status: 'DONE', content: 'tool 2 done' },
+          { type: 'GENERIC', created_at: '2026-12-08T10:00:13Z', status: 'DONE', content: 'tool 3 done' },
+        ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      );
+      const r2 = await parseTranscript(tx2, path.join(tmp, 'data-2'));
+      assert.equal(r2.transcriptOutputSpeed, 100);
+      assert.equal(r2.totalApiDurationMs, 10_000);
+
+      // 3. Same-second completion (0s) neither divides by zero nor overwrites previous valid speed
+      const tx3 = path.join(tmp, 'zero-sec.jsonl');
+      fs.writeFileSync(
+        tx3,
+        [
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:00Z',
+            input_tokens: 500,
+            output_tokens: 600,
+            tool_calls: [{ name: 'read_file', args: { Path: '"/src/1.ts"' } }],
+          },
+          { type: 'GENERIC', created_at: '2026-12-08T10:00:06Z', status: 'DONE', content: 'tool 1 done' },
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:10Z',
+            input_tokens: 600,
+            output_tokens: 200,
+            tool_calls: [{ name: 'read_file', args: { Path: '"/src/2.ts"' } }],
+          },
+          { type: 'GENERIC', created_at: '2026-12-08T10:00:10Z', status: 'DONE', content: 'tool 2 instant' },
+        ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      );
+      const r3 = await parseTranscript(tx3, path.join(tmp, 'data-3'));
+      assert.equal(r3.transcriptOutputSpeed, 100);
+      assert.equal(r3.totalApiDurationMs, 6_000);
+
+      // 4. Structured async notice GENERIC clears pending without attributing wait duration to LLM
+      const tx4 = path.join(tmp, 'notice.jsonl');
+      fs.writeFileSync(
+        tx4,
+        [
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:00Z',
+            input_tokens: 500,
+            output_tokens: 400,
+            tool_calls: [{ name: 'invoke_subagent', args: { TypeName: '"scout"' } }],
+          },
+          {
+            type: 'GENERIC',
+            created_at: '2026-12-08T10:03:00Z',
+            status: 'DONE',
+            content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T10:03:00Z sender=sub-12345678 content=done\n</SYSTEM_MESSAGE>',
+          },
+          { type: 'GENERIC', created_at: '2026-12-08T10:03:05Z', status: 'DONE', content: 'late output' },
+        ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      );
+      const r4 = await parseTranscript(tx4, path.join(tmp, 'data-4'));
+      assert.equal(r4.transcriptOutputSpeed, undefined);
+      assert.equal(r4.totalApiDurationMs, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('settles tail Antigravity PLANNER_RESPONSE via stat.mtimeMs (plain text freeze, bounds guard, pending tool_calls handoff, v3 cursor invalidation)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-agy-speed-tail-'));
+    try {
+      // 4. Final plain-text reply (no tool_calls) settled via mtimeMs, frozen across later USER_INPUT long idle
+      const txPlain = path.join(tmp, 'plain.jsonl');
+      const dataPlain = path.join(tmp, 'data-plain');
+      fs.writeFileSync(
+        txPlain,
+        `${JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T10:00:00Z',
+          input_tokens: 500,
+          output_tokens: 200,
+          content: 'All done.',
+        })}\n`,
+      );
+      const mtime4s = new Date('2026-12-08T10:00:04.000Z');
+      fs.utimesSync(txPlain, mtime4s, mtime4s);
+
+      const p1 = await parseTranscript(txPlain, dataPlain);
+      assert.equal(p1.transcriptOutputSpeed, 50);
+      assert.equal(p1.totalApiDurationMs, 4_000);
+
+      fs.appendFileSync(
+        txPlain,
+        `${JSON.stringify({
+          type: 'USER_INPUT',
+          created_at: '2026-12-08T10:05:00Z',
+          content: 'Next question after 5 minutes',
+        })}\n`,
+      );
+      const mtime5m = new Date('2026-12-08T10:05:00.000Z');
+      fs.utimesSync(txPlain, mtime5m, mtime5m);
+
+      const p2 = await parseTranscript(txPlain, dataPlain);
+      assert.equal(p2.transcriptOutputSpeed, 50);
+      assert.equal(p2.totalApiDurationMs, 4_000);
+
+      // 5a. Old file / external touch protection (> 15min)
+      const txStale = path.join(tmp, 'stale.jsonl');
+      fs.writeFileSync(
+        txStale,
+        `${JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T10:00:00Z',
+          input_tokens: 500,
+          output_tokens: 300,
+          content: 'Historical reply',
+        })}\n`,
+      );
+      const mtime20m = new Date('2026-12-08T10:20:00.000Z');
+      fs.utimesSync(txStale, mtime20m, mtime20m);
+      const staleRes = await parseTranscript(txStale, path.join(tmp, 'data-stale'));
+      assert.equal(staleRes.transcriptOutputSpeed, undefined);
+      assert.equal(staleRes.totalApiDurationMs, 0);
+
+      // 5b. Too-short protection (< 500ms)
+      const txShort = path.join(tmp, 'short.jsonl');
+      fs.writeFileSync(
+        txShort,
+        `${JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T10:00:00Z',
+          input_tokens: 500,
+          output_tokens: 300,
+          content: 'Instant write',
+        })}\n`,
+      );
+      const mtime200ms = new Date('2026-12-08T10:00:00.200Z');
+      fs.utimesSync(txShort, mtime200ms, mtime200ms);
+      const shortRes = await parseTranscript(txShort, path.join(tmp, 'data-short'));
+      assert.equal(shortRes.transcriptOutputSpeed, undefined);
+      assert.equal(shortRes.totalApiDurationMs, 0);
+
+      // 6. Tail PLANNER_RESPONSE with tool_calls (GENERIC not yet flushed) -> read-only estimate -> formal settle on next frame without double-counting
+      const txPending = path.join(tmp, 'pending-tool.jsonl');
+      const dataPending = path.join(tmp, 'data-pending');
+      fs.writeFileSync(
+        txPending,
+        `${JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T10:00:00Z',
+          input_tokens: 400,
+          output_tokens: 800,
+          tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+        })}\n`,
+      );
+      const mtime8s = new Date('2026-12-08T10:00:08.000Z');
+      fs.utimesSync(txPending, mtime8s, mtime8s);
+
+      const f1 = await parseTranscript(txPending, dataPending);
+      assert.equal(f1.transcriptOutputSpeed, 100);
+      assert.equal(f1.totalApiDurationMs, 0);
+
+      fs.appendFileSync(
+        txPending,
+        `${JSON.stringify({
+          type: 'GENERIC',
+          created_at: '2026-12-08T10:00:08Z',
+          status: 'DONE',
+          content: 'tool result',
+        })}\n`,
+      );
+      const mtime9s = new Date('2026-12-08T10:00:09.000Z');
+      fs.utimesSync(txPending, mtime9s, mtime9s);
+
+      const f2 = await parseTranscript(txPending, dataPending);
+      assert.equal(f2.transcriptOutputSpeed, 100);
+      assert.equal(f2.totalApiDurationMs, 8_000);
+
+      // 7. Legacy parserVersion: 3 cursor with bogus transcriptOutputSpeed=2772 is invalidated and reparsed to v4
+      const txV3 = path.join(tmp, 'v3-cursor.jsonl');
+      const dataV3 = path.join(tmp, 'data-v3');
+      fs.writeFileSync(
+        txV3,
+        [
+          { type: 'GENERIC', created_at: '2026-12-08T07:52:58Z', status: 'DONE', content: 'prev tool' },
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T07:52:59Z',
+            input_tokens: 1000,
+            output_tokens: 2772,
+            tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+          },
+          { type: 'GENERIC', created_at: '2026-12-08T07:53:18Z', status: 'DONE', content: 'current tool' },
+        ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      );
+      const stV3 = fs.statSync(txV3);
+      const pkgVersion = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+      const cursorDir = path.join(dataV3, 'transcript-cursors');
+      fs.mkdirSync(cursorDir, { recursive: true });
+      const cursorKey = createHash('sha256').update(path.resolve(txV3)).digest('hex');
+      const cursorFile = path.join(cursorDir, `${cursorKey}.json`);
+      fs.writeFileSync(
+        cursorFile,
+        JSON.stringify({
+          version: pkgVersion,
+          parserVersion: 3,
+          ino: stV3.ino,
+          offset: stV3.size,
+          state: {
+            tools: [],
+            agents: [],
+            skills: [],
+            mcpServers: [],
+            mcpErrors: [],
+            todos: [],
+            taskIndex: [],
+            nextTaskId: 1,
+            agentCompletions: [],
+            agentIdToToolUseId: [],
+            reopenedByTool: [],
+            usageById: [],
+            settled: { inputTokens: 1000, outputTokens: 2772, cacheCreationTokens: 0, cacheReadTokens: 0 },
+            lastStepTimeMs: Date.parse('2026-12-08T07:53:18Z'),
+            pendingAgyToolIds: [],
+            agyLaunchReceipts: [],
+            agyToolSeq: 1,
+            data: {
+              tools: [],
+              skills: [],
+              mcpServers: [],
+              mcpErrors: [],
+              agents: [],
+              todos: [],
+              compactionCount: 0,
+              steps: 0,
+              totalApiDurationMs: 1000,
+              transcriptOutputSpeed: 2772,
+            },
+          },
+        }),
+      );
+
+      const v4Res = await parseTranscript(txV3, dataV3);
+      assert.equal(v4Res.totalApiDurationMs, 19_000);
+      assert.ok(typeof v4Res.transcriptOutputSpeed === 'number');
+      assert.ok(Math.abs(v4Res.transcriptOutputSpeed - 2772 / 19) < 0.01);
+      const upgradedCursor = JSON.parse(fs.readFileSync(cursorFile, 'utf8'));
+      assert.equal(upgradedCursor.parserVersion, 4);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('guards forward tool GENERIC duration against 15min upper bound (approval delay / sleep)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-agy-speed-cap-'));
+    try {
+      const txPath = path.join(tmp, 'approval-delay.jsonl');
+      fs.writeFileSync(
+        txPath,
+        [
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:00Z',
+            input_tokens: 500,
+            output_tokens: 600,
+            tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+          },
+          { type: 'GENERIC', created_at: '2026-12-08T10:00:06Z', status: 'DONE', content: 'ok' },
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:10Z',
+            input_tokens: 600,
+            output_tokens: 180,
+            tool_calls: [{ name: 'run_command', args: { CommandLine: '"rm -rf build"' } }],
+          },
+          // 30 minutes later after user returns to approve tool call
+          { type: 'GENERIC', created_at: '2026-12-08T10:30:10Z', status: 'DONE', content: 'approved' },
+        ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      );
+      const res = await parseTranscript(txPath, path.join(tmp, 'data'));
+      assert.equal(res.transcriptOutputSpeed, 100);
+      assert.equal(res.totalApiDurationMs, 6_000);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('clears pendingAgyPlanner on corrupt/non-object JSON lines and trailing partial rest, preserves across blank lines, and ignores nameless tool_calls', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-agy-speed-corrupt-'));
+    try {
+      // 1. Corrupt JSON line clears pendingAgyPlanner so later GENERIC cannot pair across bad line
+      const txCorrupt = path.join(tmp, 'corrupt.jsonl');
+      fs.writeFileSync(
+        txCorrupt,
+        [
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:00Z',
+            input_tokens: 500,
+            output_tokens: 500,
+            tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+          }),
+          '{"type":"GENERIC", broken json',
+          JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T10:00:10Z', status: 'DONE', content: 'late tool' }),
+        ].join('\n') + '\n',
+      );
+      const rCorrupt = await parseTranscript(txCorrupt, path.join(tmp, 'data-corrupt'));
+      assert.equal(rCorrupt.transcriptOutputSpeed, undefined);
+      assert.equal(rCorrupt.totalApiDurationMs, 0);
+
+      // 2. Non-object JSON (array) clears pendingAgyPlanner, while blank line preserves it
+      const txArray = path.join(tmp, 'array.jsonl');
+      fs.writeFileSync(
+        txArray,
+        [
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:00Z',
+            input_tokens: 500,
+            output_tokens: 500,
+            tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+          }),
+          '[1, 2, 3]',
+          JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T10:00:10Z', status: 'DONE', content: 'late tool' }),
+        ].join('\n') + '\n',
+      );
+      const rArray = await parseTranscript(txArray, path.join(tmp, 'data-array'));
+      assert.equal(rArray.transcriptOutputSpeed, undefined);
+      assert.equal(rArray.totalApiDurationMs, 0);
+
+      const txBlank = path.join(tmp, 'blank.jsonl');
+      fs.writeFileSync(
+        txBlank,
+        [
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-08T10:00:00Z',
+            input_tokens: 500,
+            output_tokens: 500,
+            tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+          }),
+          '   ',
+          JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T10:00:10Z', status: 'DONE', content: 'ok' }),
+        ].join('\n') + '\n',
+      );
+      const rBlank = await parseTranscript(txBlank, path.join(tmp, 'data-blank'));
+      assert.equal(rBlank.transcriptOutputSpeed, 50);
+      assert.equal(rBlank.totalApiDurationMs, 10_000);
+
+      // 3. Trailing partial rest line (e.g. half-written USER_INPUT 5m later) must not flash bogus speed
+      const txRest = path.join(tmp, 'rest-half.jsonl');
+      const dataRest = path.join(tmp, 'data-rest');
+      fs.writeFileSync(
+        txRest,
+        `${JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T10:00:00Z',
+          input_tokens: 400,
+          output_tokens: 600,
+          tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+        })}\n`,
+      );
+      const mtime6s = new Date('2026-12-08T10:00:06.000Z');
+      fs.utimesSync(txRest, mtime6s, mtime6s);
+      const restF1 = await parseTranscript(txRest, dataRest);
+      assert.equal(restF1.transcriptOutputSpeed, 100);
+
+      fs.appendFileSync(txRest, '{"type":"USER_INPUT","created_at":"2026-12-08T10:05:00Z"');
+      const mtime5m = new Date('2026-12-08T10:05:00.000Z');
+      fs.utimesSync(txRest, mtime5m, mtime5m);
+      const restF2 = await parseTranscript(txRest, dataRest);
+      assert.equal(restF2.transcriptOutputSpeed, undefined);
+      assert.equal(restF2.totalApiDurationMs, 0);
+
+      // 4. tool_calls containing only nameless entries ([{}]) is treated as having no valid tool calls
+      const txNameless = path.join(tmp, 'nameless-tc.jsonl');
+      fs.writeFileSync(
+        txNameless,
+        `${JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T10:00:00Z',
+          input_tokens: 100,
+          output_tokens: 200,
+          tool_calls: [{}],
+        })}\n`,
+      );
+      const mtime4s = new Date('2026-12-08T10:00:04.000Z');
+      fs.utimesSync(txNameless, mtime4s, mtime4s);
+      const rNameless = await parseTranscript(txNameless, path.join(tmp, 'data-nameless'));
+      assert.equal(rNameless.transcriptOutputSpeed, 50);
+      assert.equal(rNameless.totalApiDurationMs, 4_000);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('parseTranscript handles TOCTOU concurrent appends around stat/readLines without dropping tail speed or borrowing later mtimeMs', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-agy-speed-toctou-'));
+    const origOpen = fs.promises.open;
+    try {
+      // Scenario A: plain-text PLANNER_RESPONSE\n appended AFTER initial file.stat() and BEFORE readLines()
+      const txAppendBeforeRead = path.join(tmp, 'append-before-read.jsonl');
+      const dataA = path.join(tmp, 'data-a');
+      fs.writeFileSync(
+        txAppendBeforeRead,
+        `${JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-08T10:00:00Z', content: 'hi' })}\n`,
+      );
+      const t0 = new Date('2026-12-08T10:00:00.000Z');
+      fs.utimesSync(txAppendBeforeRead, t0, t0);
+
+      let injectedA = false;
+      fs.promises.open = async (p, flags, mode) => {
+        const handle = await origOpen(p, flags, mode);
+        if (String(p) !== txAppendBeforeRead) return handle;
+        const origStat = handle.stat.bind(handle);
+        handle.stat = async (...args) => {
+          const st = await origStat(...args);
+          if (!injectedA) {
+            injectedA = true;
+            // Concurrent append right after initial stat(), before readLines()
+            fs.appendFileSync(
+              txAppendBeforeRead,
+              `${JSON.stringify({
+                type: 'PLANNER_RESPONSE',
+                created_at: '2026-12-08T10:00:05Z',
+                input_tokens: 300,
+                output_tokens: 200,
+                content: 'Done.',
+              })}\n`,
+            );
+            const t9 = new Date('2026-12-08T10:00:09.000Z');
+            fs.utimesSync(txAppendBeforeRead, t9, t9);
+          }
+          return st;
+        };
+        return handle;
+      };
+
+      const resA = await parseTranscript(txAppendBeforeRead, dataA);
+      assert.equal(resA.transcriptOutputSpeed, 50);
+      assert.equal(resA.totalApiDurationMs, 4_000);
+
+      // Scenario B: subsequent USER_INPUT appended right AFTER readLines() finishes, BEFORE postStat (postStat.size > end)
+      fs.promises.open = origOpen;
+      const txGrowAfterRead = path.join(tmp, 'grow-after-read.jsonl');
+      const dataB = path.join(tmp, 'data-b');
+      fs.writeFileSync(
+        txGrowAfterRead,
+        `${JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T10:00:00Z',
+          input_tokens: 300,
+          output_tokens: 200,
+          content: 'Finished reply.',
+        })}\n`,
+      );
+      const t4 = new Date('2026-12-08T10:00:04.000Z');
+      fs.utimesSync(txGrowAfterRead, t4, t4);
+
+      let injectedB = false;
+      fs.promises.open = async (p, flags, mode) => {
+        const handle = await origOpen(p, flags, mode);
+        if (String(p) !== txGrowAfterRead) return handle;
+        const origRead = handle.read.bind(handle);
+        handle.read = async (...args) => {
+          const out = await origRead(...args);
+          if (!injectedB && out.bytesRead === 0) {
+            injectedB = true;
+            // Concurrent later event written right as readLines() hit EOF
+            fs.appendFileSync(
+              txGrowAfterRead,
+              `${JSON.stringify({
+                type: 'USER_INPUT',
+                created_at: '2026-12-08T10:05:00Z',
+                content: 'Follow-up after 5m',
+              })}\n`,
+            );
+            const t5m = new Date('2026-12-08T10:05:00.000Z');
+            fs.utimesSync(txGrowAfterRead, t5m, t5m);
+          }
+          return out;
+        };
+        return handle;
+      };
+
+      const resB1 = await parseTranscript(txGrowAfterRead, dataB);
+      // Must NOT settle with the later USER_INPUT mtimeMs nor estimate bogus 0.67 tok/s
+      assert.equal(resB1.transcriptOutputSpeed, undefined);
+      assert.equal(resB1.totalApiDurationMs, 0);
+
+      // Next frame reads the appended USER_INPUT and clears pending cleanly
+      fs.promises.open = origOpen;
+      const resB2 = await parseTranscript(txGrowAfterRead, dataB);
+      assert.equal(resB2.transcriptOutputSpeed, undefined);
+      assert.equal(resB2.totalApiDurationMs, 0);
+    } finally {
+      fs.promises.open = origOpen;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('cost, daily-cost (calendar weeklyCostPeriod), speed, usage-pace, external-usage', () => {
@@ -562,6 +1101,46 @@ describe('cost, daily-cost (calendar weeklyCostPeriod), speed, usage-pace, exter
         context_window: { current_usage: { input_tokens: 10, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 1 } },
       }, dataDir);
       assert.equal(speed2, 50);
+
+      // Antigravity path (no native total_api_duration_ms): ignores stale speed-cache, immune to PTY clobbering, never writes speed-cache
+      const agyTxPath = path.join(tmp, 'agy-tx.jsonl');
+      const dirtyDataDir = path.join(tmp, 'agy-dirty-data');
+      const dirtyCacheDir = path.join(dirtyDataDir, 'speed-cache');
+      fs.mkdirSync(dirtyCacheDir, { recursive: true });
+      const agyCacheKey = createHash('sha256').update(path.resolve(agyTxPath)).digest('hex');
+      const dirtyCacheFile = path.join(dirtyCacheDir, `${agyCacheKey}.json`);
+      const poisonedCache = JSON.stringify({ apiDurationMs: 19_000, usageKey: '1000:2772:0:0', speed: 2772 });
+      fs.writeFileSync(dirtyCacheFile, poisonedCache);
+
+      const agyStdin = {
+        transcript_path: agyTxPath,
+        context_window: { current_usage: { input_tokens: 1000, output_tokens: 2772, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } },
+      };
+      const agyTx1 = {
+        tools: [],
+        skills: [],
+        mcpServers: [],
+        mcpErrors: [],
+        agents: [],
+        todos: [],
+        totalApiDurationMs: 19_000,
+        transcriptOutputSpeed: 145.89,
+        lastTurnUsage: { inputTokens: 1000, outputTokens: 2772, cacheCreationTokens: 0, cacheReadTokens: 0 },
+      };
+      assert.equal(getOutputSpeed(agyStdin, dirtyDataDir, agyTx1), 145.89);
+
+      // Simulate PTY idle redraw with stale stdin + updated transcript speed (and higher totalApiDurationMs)
+      const agyTx2 = { ...agyTx1, totalApiDurationMs: 25_000, transcriptOutputSpeed: 88.5 };
+      assert.equal(getOutputSpeed(agyStdin, dirtyDataDir, agyTx2), 88.5);
+      // Poisoned speed-cache file was not touched/rewritten
+      assert.equal(fs.readFileSync(dirtyCacheFile, 'utf8'), poisonedCache);
+
+      // Invalid transcriptOutputSpeed values yield null and clean dataDir never creates speed-cache
+      const cleanAgyDataDir = path.join(tmp, 'agy-clean-data');
+      assert.equal(getOutputSpeed(agyStdin, cleanAgyDataDir, { ...agyTx1, transcriptOutputSpeed: 0 }), null);
+      assert.equal(getOutputSpeed(agyStdin, cleanAgyDataDir, { ...agyTx1, transcriptOutputSpeed: Number.NaN }), null);
+      assert.equal(getOutputSpeed(agyStdin, cleanAgyDataDir, { ...agyTx1, transcriptOutputSpeed: undefined }), null);
+      assert.equal(fs.existsSync(path.join(cleanAgyDataDir, 'speed-cache')), false);
 
       const now = Date.parse('2026-11-18T12:00:00Z');
       // 4h elapsed in 5h window? No, 1h elapsed (resets in 4h) and 80% used -> projected 400% (critical!)

@@ -12,6 +12,7 @@ import { stripAnsi, textWidth, truncateTextToWidth, visibleWidth, wrapToWidth } 
 import { formatAgo, formatResetTime, wallClock } from '../src/render/time.ts';
 import { isLimitReached } from '../src/types.ts';
 import { extraCmdLabel } from '../src/extra-cmd.ts';
+import { humanizeModelId } from '../src/stdin.ts';
 import { renderStdin } from '../src/main.ts';
 import { computeNextRefreshDelay, createRenderWorker, stripAnsiAndNbsp, terminalFilter } from '../hud.mjs';
 import * as collector from '../collector.mjs';
@@ -1328,5 +1329,64 @@ describe('render / expanded, compact, i18n, colors, quota styles, wrapping', () 
     for (const row of narrowModelRows) {
       assert.ok(!row.includes('│'), `70-col single-column row must not contain │: ${row}`);
     }
+  });
+
+  test('renders Gemini 4 Neon, Gemini 4 Carbon, and Orchestrator (Argon) in models/compact views and humanizeModelId', () => {
+    assert.equal(humanizeModelId('gemini-4-neon-xhigh'), 'Gemini 4 Neon');
+    assert.equal(humanizeModelId('gemini-4-neon'), 'Gemini 4 Neon');
+    assert.equal(humanizeModelId('gemini-4-carbon-high'), 'Gemini 4 Carbon');
+    assert.equal(humanizeModelId('gemini-4-carbon'), 'Gemini 4 Carbon');
+    assert.equal(humanizeModelId('orchestrator-argon'), 'Orchestrator (Argon)');
+    assert.equal(humanizeModelId('orchestrator-neon'), 'Orchestrator (Neon)');
+    assert.equal(humanizeModelId('orchestrator-carbon'), 'Orchestrator (Carbon)');
+
+    const v1526Models = [
+      {
+        id: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon (XHigh)',
+        remainingFraction: 0.82,
+        resetTime: new Date(NOW + 2 * 3600_000).toISOString(),
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+      },
+      {
+        id: 'gemini-4-carbon',
+        displayName: 'Gemini 4 Carbon (High)',
+        remainingFraction: 0.74,
+        resetTime: new Date(NOW + 3 * 3600_000).toISOString(),
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+      },
+      {
+        id: 'orchestrator-argon',
+        displayName: 'Orchestrator (Argon)',
+        remainingFraction: 0.65,
+        resetTime: new Date(NOW + 4 * 3600_000).toISOString(),
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+      },
+      {
+        id: 'claude-opus-5-5',
+        displayName: 'Claude Opus 5.5 (High)',
+        remainingFraction: 0.91,
+        resetTime: new Date(NOW + 5 * 3600_000).toISOString(),
+        modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+      },
+    ];
+
+    const modelsOut = stripAnsi(renderPlain(baseCtx({
+      config: mergeConfig({ display: { quotaStyle: 'models', columnWidth: 46 } }),
+      agyQuota: { ...baseCtx().agyQuota, models: v1526Models },
+    }), 140, NOW));
+    assert.match(modelsOut, /Gemini 4 Neon\(XHigh\)\s+\S+\s+82\.00%/);
+    assert.match(modelsOut, /Gemini 4 Carbon\(High\)\s+\S+\s+74\.00%/);
+    assert.match(modelsOut, /Orchestrator\(Argon\)\s+\S+\s+65\.00%/);
+    assert.match(modelsOut, /Opus 5\.5\(High\)\s+\S+\s+91\.00%/);
+
+    const compactOut = stripAnsi(renderPlain(baseCtx({
+      config: mergeConfig({ display: { quotaStyle: 'compact' } }),
+      agyQuota: { ...baseCtx().agyQuota, models: v1526Models },
+    }), 140, NOW));
+    assert.match(compactOut, /Google:.*Neon[█░]{3}/);
+    assert.match(compactOut, /Google:.*Carbon[█░]{3}/);
+    assert.match(compactOut, /Google:.*Orch[█░]{3}/);
+    assert.match(compactOut, /Anthropic:.*Opus[█░]{3}/);
   });
 });

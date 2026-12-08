@@ -13,6 +13,11 @@ interface SpeedState {
 
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
+const validTranscriptSpeed = (transcript?: TranscriptData): number | null => {
+  const v = transcript?.transcriptOutputSpeed;
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+};
+
 function speedFile(dataDir: string, transcriptPath: string): string {
   const key = createHash('sha256').update(path.resolve(transcriptPath)).digest('hex');
   return path.join(dataDir, 'speed-cache', `${key}.json`);
@@ -42,6 +47,12 @@ function writeState(file: string, state: SpeedState): void {
 }
 
 export function getOutputSpeed(stdin: StdinData, dataDir: string, transcript?: TranscriptData): number | null {
+  const fallbackSpeed = validTranscriptSpeed(transcript);
+  const nativeApiDurationMs = stdin.cost?.total_api_duration_ms ?? stdin.total_api_duration_ms;
+  if (!isCount(nativeApiDurationMs)) {
+    return fallbackSpeed;
+  }
+
   const transcriptPath = (stdin.transcript_path || stdin.session_id || stdin.conversation_id)?.trim();
   const cu = stdin.context_window?.current_usage;
   const tu = transcript?.lastTurnUsage;
@@ -50,31 +61,30 @@ export function getOutputSpeed(stdin: StdinData, dataDir: string, transcript?: T
   const ccTok = cu ? cu.cache_creation_input_tokens : tu?.cacheCreationTokens;
   const crTok = cu ? cu.cache_read_input_tokens : tu?.cacheReadTokens;
   const output = (cu || tu) ? outTok : stdin.context_window?.total_output_tokens;
-  const apiDurationMs = stdin.cost?.total_api_duration_ms ?? stdin.total_api_duration_ms ?? transcript?.totalApiDurationMs;
 
-  if (!transcriptPath || (!cu && !tu) || !isCount(output) || !isCount(apiDurationMs)) {
-    return transcript?.transcriptOutputSpeed ?? null;
+  if (!transcriptPath || (!cu && !tu) || !isCount(output)) {
+    return fallbackSpeed;
   }
 
   const file = speedFile(dataDir, transcriptPath);
   const usageKey = [inTok ?? 0, output, ccTok ?? 0, crTok ?? 0].join(':');
 
   const previous = readState(file);
-  if (!previous || apiDurationMs < previous.apiDurationMs) {
-    writeState(file, { apiDurationMs, usageKey, speed: null });
-    return transcript?.transcriptOutputSpeed ?? null;
+  if (!previous || nativeApiDurationMs < previous.apiDurationMs) {
+    writeState(file, { apiDurationMs: nativeApiDurationMs, usageKey, speed: null });
+    return fallbackSpeed;
   }
 
-  if (apiDurationMs === previous.apiDurationMs) {
-    return previous.speed ?? transcript?.transcriptOutputSpeed ?? null;
+  if (nativeApiDurationMs === previous.apiDurationMs) {
+    return previous.speed ?? fallbackSpeed;
   }
 
-  const deltaMs = apiDurationMs - previous.apiDurationMs;
+  const deltaMs = nativeApiDurationMs - previous.apiDurationMs;
   const isNewResponse = usageKey !== previous.usageKey && output > 0;
   const speed = isNewResponse && deltaMs >= MIN_API_DELTA_MS
     ? output / (deltaMs / 1000)
     : previous.speed;
 
-  writeState(file, { apiDurationMs, usageKey, speed });
-  return speed ?? transcript?.transcriptOutputSpeed ?? null;
+  writeState(file, { apiDurationMs: nativeApiDurationMs, usageKey, speed });
+  return speed ?? fallbackSpeed;
 }

@@ -1,5 +1,11 @@
 import type { AgyModelQuota, AgyQuotaProbe, AgyQuotaWindow } from '../types.ts';
-import { classifyQuotaProvider, getLegacyModelQuotaWindow, isAgyImageModel, type AgyProviderKey } from '../agy-quota.ts';
+import {
+  classifyQuotaProvider,
+  getLegacyModelQuotaWindow,
+  isAgyImageModel,
+  resolveProviderQuotaWindow,
+  type AgyProviderKey,
+} from '../agy-quota.ts';
 import { t } from '../i18n/index.ts';
 import { sanitizeDisplayText } from '../utils/sanitize.ts';
 import type { Frame } from './frame.ts';
@@ -9,7 +15,8 @@ import { formatResetTime, wallClock } from './time.ts';
 
 function simplifyModelName(name: string): string {
   const rules: Array<[RegExp, (...m: string[]) => string]> = [
-    [/^Gemini ([\d.]+) (Flash|Pro|Argon|Hydrogen) \(([^)]+)\)/, (_, ver, fam, rawTier) => `Gemini ${ver} ${fam}(${rawTier.replace(/\s+thinking$/i, '').trim()})`],
+    [/^Gemini ([\d.]+) (Flash|Pro|Argon|Hydrogen|Neon|Carbon) \(([^)]+)\)/, (_, ver, fam, rawTier) => `Gemini ${ver} ${fam}(${rawTier.replace(/\s+thinking$/i, '').trim()})`],
+    [/^Orchestrator \(([^)]+)\)/, (_, variant) => `Orchestrator(${variant.replace(/\s+thinking$/i, '').trim()})`],
     [/^Claude (\w+) ([\d.]+) \(([^)]+)\)/, (_, fam, ver, rawTier) => `${fam} ${ver}(${rawTier.replace(/\s+thinking$/i, '').trim()})`],
     [/^GPT-OSS (.+?) \(\w+\)/, (_, spec) => `GPT-OSS ${spec}`],
   ];
@@ -22,9 +29,12 @@ function simplifyModelName(name: string): string {
 
 function compactModelName(displayName: string): string {
   const rules: Array<[RegExp, (...m: string[]) => string]> = [
-    [/^Gemini [\d.]+ (Flash|Pro|Argon|Hydrogen).*/i, (_, fam) => fam],
+    [/orchestrator/i, () => 'Orch'],
+    [/^Gemini [\d.]+ (Flash|Pro|Argon|Hydrogen|Neon|Carbon).*/i, (_, fam) => fam],
     [/^Claude (\w+) [\d.]+ \((\w+)\)/i, (_, fam) => fam],
     [/^GPT-OSS .*/i, () => 'GPT'],
+    [/gemini-.*neon/i, () => 'Neon'],
+    [/gemini-.*carbon/i, () => 'Carbon'],
     [/gemini-.*hydrogen/i, () => 'Hydrogen'],
     [/gemini-.*argon/i, () => 'Argon'],
     [/gemini-.*flash/i, () => 'Flash'],
@@ -188,8 +198,11 @@ function renderProviderTable(f: Frame, probe: AgyQuotaProbe): string[] {
     const bucket = buckets[TABLE_BUCKET_KEYS[provider]];
     for (const winKey of windowKeys) {
       const win = group[winKey];
-      if (isNonExpired(win, now)) bucket[winKey] = win;
-      else if (win && provider !== 'argon') bucket[winKey] ??= recovered;
+      if (isNonExpired(win, now)) {
+        bucket[winKey] = resolveProviderQuotaWindow(win, bucket[winKey], now) ?? win;
+      } else if (win && provider !== 'argon') {
+        bucket[winKey] ??= recovered;
+      }
     }
   }
 

@@ -6,9 +6,14 @@ export const FALLBACK_AGENT_MODEL_IDS = [
   'gemini-3.5-flash-extra-low',
   'gemini-pro-agent',
   'gemini-3.1-pro-low',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-4-hydrogen',
   'gemini-4-argon',
   'claude-sonnet-4-6',
   'claude-opus-4-6-thinking',
+  'claude-sonnet-5-5',
+  'claude-opus-5-5',
   'gpt-oss-120b-medium',
 ];
 
@@ -73,6 +78,7 @@ export function isQuotaImageModel(model) {
 export function modelProviderKey(model) {
   if (!model?.id) return null;
   const name = `${model.id} ${model.displayName || ''}`;
+  if (/orchestrator/i.test(name)) return 'google';
   if (/argon/i.test(name)) return 'argon';
   if (model.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(name)) return 'google';
   if (model.modelProvider === 'MODEL_PROVIDER_ANTHROPIC' || /claude|gpt/i.test(name)) return 'claude';
@@ -131,6 +137,7 @@ const SAME_CYCLE_SKEW_MS = 60 * 1000;
 /**
  * 同一重置周期内取更低剩余额度防倒退；
  * 两侧都满额且均未过期时锚定更早的重置时间，防止服务端滑动窗口把倒计时越推越远；
+ * 旧缓存为滑动满额而新响应为未过期真实消耗时，优先采用新响应（避免旧滑动 resetTime 压过真实锚定重置时间）；
  * 其余跨周期情形取重置时间更晚的一方——窗口耗尽后重置回满额属于新周期，不能被旧周期的 0% 压住。
  */
 export function pickAnchoredWindow(oldWin, freshWin, now = Date.now()) {
@@ -144,6 +151,9 @@ export function pickAnchoredWindow(oldWin, freshWin, now = Date.now()) {
   }
   if (bothFinite && oldWin.remainingFraction >= 1 && freshWin.remainingFraction >= 1 && oldTs > now && freshTs > now) {
     return oldTs < freshTs ? { ...freshWin, resetTime: oldWin.resetTime } : freshWin;
+  }
+  if (bothFinite && oldWin.remainingFraction >= 1 && freshWin.remainingFraction < 1 && freshTs > now) {
+    return freshWin;
   }
   if (bothFinite) return freshTs > oldTs ? freshWin : oldWin;
   // 无重置时间的窗口（例如被服务端停用的 5h）不具备周期可比性，直接采用新值避免旧状态滞留

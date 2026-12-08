@@ -23,6 +23,9 @@ const MCP_ERRORS_MAX = 64;
 const MCP_TOOL = /^mcp__(.+?)__(.+)$/;
 const AGY_MCP_TOOL = /^mcp_([^_]+)_(.+)$/;
 const EFFORT_COMMAND = /^<local-command-stdout>Set effort level to (\w+)/;
+const MIN_TRANSCRIPT_SPEED_MS = 1000;
+const MIN_TAIL_SPEED_MS = 500;
+const MAX_TRANSCRIPT_SPEED_MS = 15 * 60 * 1000;
 
 interface Usage {
   input_tokens?: unknown;
@@ -43,6 +46,12 @@ interface Block {
 interface AgyToolCall {
   name?: string;
   args?: Record<string, unknown>;
+}
+
+interface PendingAgyPlanner {
+  createdAtMs: number;
+  outputTokens: number;
+  hasToolCalls: boolean;
 }
 
 interface Entry {
@@ -419,7 +428,7 @@ class Parser {
   private usageById = new Map<string, SessionTokenUsage>();
   private settled: SessionTokenUsage = { ...ZERO_USAGE };
   private lastIdlessUsage: string | undefined;
-  private lastStepTimeMs: number | null = null;
+  private pendingAgyPlanner: PendingAgyPlanner | null = null;
   private pendingAgyToolIds: string[] = [];
   private agyLaunchReceipts = new Map<string, string>();
   private agyToolSeq = 0;
@@ -489,12 +498,20 @@ class Parser {
   }
 
   line(raw: string): void {
+    if (!raw.trim()) {
+      this.lastIdlessUsage = undefined;
+      return;
+    }
     let entry: Entry | null = null;
     try {
-      entry = raw.trim() ? (JSON.parse(raw) as Entry) : null;
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        entry = parsed as Entry;
+      }
     } catch {}
-    if (!entry || typeof entry !== 'object') {
+    if (!entry) {
       this.lastIdlessUsage = undefined;
+      this.pendingAgyPlanner = null;
       return;
     }
 
@@ -508,8 +525,24 @@ class Parser {
     if (at && !this.data.sessionStart) this.data.sessionStart = at;
 
     const entryTimeMs = at ? at.getTime() : null;
-    if (entry.type === 'PLANNER_RESPONSE' && this.lastStepTimeMs !== null && entryTimeMs !== null && entryTimeMs >= this.lastStepTimeMs) {
-      this.data.totalApiDurationMs = (this.data.totalApiDurationMs ?? 0) + (entryTimeMs - this.lastStepTimeMs);
+    if (this.pendingAgyPlanner !== null) {
+      const isToolResultGeneric =
+        entry.type === 'GENERIC' &&
+        !isStructuredGenericNotice(typeof entry.content === 'string' ? entry.content : '');
+      if (isToolResultGeneric && this.pendingAgyPlanner.hasToolCalls) {
+        if (entryTimeMs !== null && entryTimeMs >= this.pendingAgyPlanner.createdAtMs) {
+          const durationMs = entryTimeMs - this.pendingAgyPlanner.createdAtMs;
+          if (durationMs <= MAX_TRANSCRIPT_SPEED_MS) {
+            if (durationMs > 0) {
+              this.data.totalApiDurationMs = (this.data.totalApiDurationMs ?? 0) + durationMs;
+            }
+            if (this.pendingAgyPlanner.outputTokens > 0 && durationMs >= MIN_TRANSCRIPT_SPEED_MS) {
+              this.data.transcriptOutputSpeed = this.pendingAgyPlanner.outputTokens / (durationMs / 1000);
+            }
+          }
+        }
+      }
+      this.pendingAgyPlanner = null;
     }
 
     // Antigravity native transcript entries
@@ -531,10 +564,6 @@ class Parser {
       this.assistant(entry, at);
     } else {
       this.lastIdlessUsage = undefined;
-    }
-
-    if (entryTimeMs !== null && Number.isFinite(entryTimeMs)) {
-      this.lastStepTimeMs = entryTimeMs;
     }
 
     if (entry.type === 'user' && typeof entry.message?.content === 'string') {
@@ -590,9 +619,18 @@ class Parser {
       this.data.lastTurnUsage = { ...usage };
       const ctxTokens = usage.inputTokens + usage.cacheCreationTokens + usage.cacheReadTokens;
       if (ctxTokens > 0) this.data.contextTokens = ctxTokens;
-      if (usage.outputTokens > 0 && this.lastStepTimeMs !== null && entryTimeMs !== null && entryTimeMs - this.lastStepTimeMs >= 500) {
-        this.data.transcriptOutputSpeed = usage.outputTokens / ((entryTimeMs - this.lastStepTimeMs) / 1000);
+      if (entryTimeMs !== null) {
+        const hasToolCalls = Array.isArray(entry.tool_calls) && entry.tool_calls.some((tc) => Boolean(tc?.name));
+        this.pendingAgyPlanner = {
+          createdAtMs: entryTimeMs,
+          outputTokens: usage.outputTokens,
+          hasToolCalls,
+        };
+      } else {
+        this.pendingAgyPlanner = null;
       }
+    } else {
+      this.pendingAgyPlanner = null;
     }
 
     if (Array.isArray(entry.tool_calls)) {
@@ -1186,7 +1224,7 @@ class Parser {
       usageById: [...this.usageById],
       settled: this.settled,
       lastIdlessUsage: this.lastIdlessUsage,
-      lastStepTimeMs: this.lastStepTimeMs,
+      pendingAgyPlanner: this.pendingAgyPlanner,
       pendingAgyToolIds: this.pendingAgyToolIds,
       agyLaunchReceipts: [...this.agyLaunchReceipts],
       agyToolSeq: this.agyToolSeq,
@@ -1223,7 +1261,22 @@ class Parser {
     parser.usageById = new Map(s.usageById);
     parser.settled = s.settled;
     parser.lastIdlessUsage = s.lastIdlessUsage;
-    parser.lastStepTimeMs = s.lastStepTimeMs ?? null;
+    const pending = s.pendingAgyPlanner;
+    parser.pendingAgyPlanner =
+      pending &&
+      typeof pending === 'object' &&
+      typeof pending.createdAtMs === 'number' &&
+      Number.isFinite(pending.createdAtMs) &&
+      typeof pending.outputTokens === 'number' &&
+      Number.isFinite(pending.outputTokens) &&
+      pending.outputTokens >= 0 &&
+      typeof pending.hasToolCalls === 'boolean'
+        ? {
+            createdAtMs: pending.createdAtMs,
+            outputTokens: pending.outputTokens,
+            hasToolCalls: pending.hasToolCalls,
+          }
+        : null;
     parser.pendingAgyToolIds = s.pendingAgyToolIds ?? [];
     parser.agyLaunchReceipts = new Map(s.agyLaunchReceipts);
     parser.agyToolSeq = s.agyToolSeq ?? 0;
@@ -1234,7 +1287,27 @@ class Parser {
     return parser;
   }
 
-  finish(todoFiles?: string[]): TranscriptData {
+  hasPendingAgyPlanner(): boolean {
+    return this.pendingAgyPlanner !== null;
+  }
+
+  settleTailPlanner(fileMtimeMs?: number): boolean {
+    if (!this.pendingAgyPlanner || this.pendingAgyPlanner.hasToolCalls) return false;
+    const pending = this.pendingAgyPlanner;
+    this.pendingAgyPlanner = null;
+    if (typeof fileMtimeMs === 'number' && Number.isFinite(fileMtimeMs)) {
+      const deltaMs = fileMtimeMs - pending.createdAtMs;
+      if (deltaMs >= MIN_TAIL_SPEED_MS && deltaMs <= MAX_TRANSCRIPT_SPEED_MS) {
+        this.data.totalApiDurationMs = (this.data.totalApiDurationMs ?? 0) + Math.round(deltaMs);
+        if (pending.outputTokens > 0) {
+          this.data.transcriptOutputSpeed = pending.outputTokens / (deltaMs / 1000);
+        }
+      }
+    }
+    return true;
+  }
+
+  finish(todoFiles?: string[], fileMtimeMs?: number): TranscriptData {
     this.refreshTodosFromDisk(todoFiles);
     for (const [id, endTime] of this.agentCompletions) {
       const agent = this.agents.get(id);
@@ -1245,8 +1318,21 @@ class Parser {
     }
     const sessionTokens = { ...this.settled };
     for (const usage of this.usageById.values()) addUsage(sessionTokens, usage);
+    let estimatedSpeed: number | undefined;
+    if (
+      this.pendingAgyPlanner &&
+      this.pendingAgyPlanner.outputTokens > 0 &&
+      typeof fileMtimeMs === 'number' &&
+      Number.isFinite(fileMtimeMs)
+    ) {
+      const deltaMs = fileMtimeMs - this.pendingAgyPlanner.createdAtMs;
+      if (deltaMs >= MIN_TAIL_SPEED_MS && deltaMs <= MAX_TRANSCRIPT_SPEED_MS) {
+        estimatedSpeed = this.pendingAgyPlanner.outputTokens / (deltaMs / 1000);
+      }
+    }
     return {
       ...this.data,
+      ...(estimatedSpeed !== undefined ? { transcriptOutputSpeed: estimatedSpeed } : {}),
       tools: [...this.tools.values()].slice(-TOOLS_KEPT),
       agents: [...this.agents.values()],
       skills: [...this.skills],
@@ -1290,7 +1376,7 @@ export interface Cursor {
 }
 
 const CURSORS_KEPT = 32;
-const CURSOR_PARSER_VERSION = 3;
+const CURSOR_PARSER_VERSION = 4;
 const STALE_TMP_AGE_MS = 60 * 1000;
 const CHUNK_BYTES = 1 << 20;
 const CHECKPOINT_BYTES = 32 << 20;
@@ -1441,6 +1527,7 @@ async function parseFrom(
   offset: number,
   save: (parser: Parser, offset: number) => void,
   todoFiles?: string[],
+  fileMtimeMs?: number,
 ): Promise<TranscriptData> {
   let saved = offset;
   const { end, rest } = await readLines(file, offset, (line, lineEnd) => {
@@ -1450,9 +1537,29 @@ async function parseFrom(
       saved = lineEnd;
     }
   });
-  if (end > saved) save(parser, end);
+  let settledTail = false;
+  let effectiveMtimeMs: number | undefined = fileMtimeMs;
+  if (end > offset && parser.hasPendingAgyPlanner()) {
+    if (!rest) {
+      let postStat: fs.Stats | null = null;
+      try {
+        postStat = await file.stat();
+      } catch {}
+      if (postStat && postStat.size === end) {
+        effectiveMtimeMs = postStat.mtimeMs;
+        settledTail = parser.settleTailPlanner(postStat.mtimeMs);
+      } else {
+        effectiveMtimeMs = undefined;
+      }
+    } else {
+      effectiveMtimeMs = undefined;
+    }
+  } else if (rest && parser.hasPendingAgyPlanner()) {
+    effectiveMtimeMs = undefined;
+  }
+  if (end > saved || settledTail) save(parser, end);
   if (rest) parser.line(rest);
-  return parser.finish(todoFiles);
+  return parser.finish(todoFiles, effectiveMtimeMs);
 }
 
 export async function parseTranscript(
@@ -1475,12 +1582,12 @@ export async function parseTranscript(
     const cursor = readCursor(cursorFile);
     if (cursor && (await resumes(file, stat, cursor))) {
       try {
-        return await parseFrom(file, Parser.load(cursor.state), cursor.offset, save, todoFiles);
+        return await parseFrom(file, Parser.load(cursor.state), cursor.offset, save, todoFiles, stat.mtimeMs);
       } catch (err) {
         debug('Saved transcript state unusable, rereading:', err instanceof Error ? err.message : err);
       }
     }
-    return await parseFrom(file, new Parser(), 0, save, todoFiles);
+    return await parseFrom(file, new Parser(), 0, save, todoFiles, stat.mtimeMs);
   } catch (err) {
     debug('Transcript read failed:', err instanceof Error ? err.message : err);
     return emptyTranscript();

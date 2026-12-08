@@ -872,4 +872,464 @@ describe('agy-quota / pickFresherQuotaWindow & mergeAgyQuotaProbe', () => {
     assert.equal(argonFallbackUsage?.sevenDay, 15);
     assert.equal(argonFallbackUsage?.sevenDayLabel, undefined);
   });
+
+  test('classifies Orchestrator (Argon/Neon/Carbon) and Gemini 4 Neon/Carbon/Hydrogen under google without Argon 7d mislabeling', () => {
+    assert.equal(classifyQuotaProvider('orchestrator-argon', 'Orchestrator (Argon)', 'MODEL_PROVIDER_GOOGLE'), 'google');
+    assert.equal(classifyQuotaProvider('orchestrator-argon', 'Orchestrator (Argon)', null), 'google');
+    assert.equal(classifyQuotaProvider('orchestrator-neon', 'Orchestrator (Neon)', null), 'google');
+    assert.equal(classifyQuotaProvider('orchestrator-carbon', 'Orchestrator (Carbon)', null), 'google');
+    assert.equal(classifyQuotaProvider('gemini-4-neon', 'Gemini 4 Neon (XHigh)', 'MODEL_PROVIDER_GOOGLE'), 'google');
+    assert.equal(classifyQuotaProvider('gemini-4-carbon', 'Gemini 4 Carbon (High)', null), 'google');
+    assert.equal(classifyQuotaProvider('gemini-4-hydrogen', 'Gemini 4 Hydrogen (XHigh)', null), 'google');
+    assert.equal(classifyQuotaProvider('gemini-4-argon', 'Gemini 4 Argon (Medium)', 'MODEL_PROVIDER_GOOGLE'), 'argon');
+
+    const probe = {
+      models: [],
+      providerQuota: {
+        google: {
+          fiveHour: { remainingFraction: 0.97, resetTime: fiveHourReset },
+          weekly: { remainingFraction: 0.47, resetTime: weeklyReset },
+        },
+        argon: {
+          weekly: { remainingFraction: 0.8, resetTime: weeklyReset },
+        },
+      },
+      unavailableReason: null,
+      tierName: 'Pro',
+      accountEmail: null,
+      updateInfo: null,
+    };
+
+    const orchUsage = agyQuotaToUsageData(
+      probe,
+      { model: { id: 'orchestrator-argon', display_name: 'Orchestrator (Argon)' } },
+      now,
+    );
+    assert.equal(orchUsage?.fiveHour, 3);
+    assert.equal(orchUsage?.sevenDay, 53);
+    assert.equal(orchUsage?.sevenDayLabel, undefined, 'Orchestrator (Argon) belongs to Google, not Argon 7d');
+
+    const argonUsage = agyQuotaToUsageData(
+      probe,
+      { model: { id: 'gemini-4-argon', display_name: 'Gemini 4 Argon (Medium)' } },
+      now,
+    );
+    assert.equal(argonUsage?.fiveHour, null);
+    assert.equal(argonUsage?.sevenDay, 20);
+    assert.equal(argonUsage?.sevenDayLabel, 'Argon 7d');
+  });
+
+  test('replays agy v1.5.26 state.json quota over sliding 100% cloud cache without false Argon row', async () => {
+    const { agyQuotaExtraLines } = await import('../src/render/quota-table.ts');
+    const { mergeConfig } = await import('../src/config.ts');
+    const { stripAnsi } = await import('../src/render/ansi.ts');
+
+    const replayNow = Date.parse('2026-12-08T08:00:00.000Z');
+    const sliding5h = new Date(replayNow + 5 * 3600_000).toISOString();
+    const sliding7d = new Date(replayNow + 7 * 86400_000).toISOString();
+    const real5h = new Date(replayNow + 3 * 3600_000 + 42 * 60_000).toISOString();
+    const realWeekly = new Date(replayNow + (5 * 24 * 60 + 18 * 60 + 5) * 60_000).toISOString();
+
+    const probe = {
+      models: [
+        {
+          id: 'gemini-4-neon',
+          displayName: 'Gemini 4 Neon (XHigh)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 1,
+          resetTime: sliding7d,
+          windows: {
+            fiveHour: { remainingFraction: 1, resetTime: sliding5h, observedAt: replayNow - 60_000 },
+            weekly: { remainingFraction: 1, resetTime: sliding7d, observedAt: replayNow - 60_000 },
+          },
+        },
+        {
+          id: 'orchestrator-argon',
+          displayName: 'Orchestrator (Argon)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 1,
+          resetTime: sliding7d,
+          windows: {
+            fiveHour: { remainingFraction: 1, resetTime: sliding5h, observedAt: replayNow - 60_000 },
+            weekly: { remainingFraction: 1, resetTime: sliding7d, observedAt: replayNow - 60_000 },
+          },
+        },
+        {
+          id: 'claude-opus-5-5',
+          displayName: 'Claude Opus 5.5 (High)',
+          modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+          remainingFraction: 0.4,
+          resetTime: sliding5h,
+          windows: {
+            fiveHour: { remainingFraction: 0.4, resetTime: sliding5h, observedAt: replayNow - 60_000 },
+            weekly: { remainingFraction: 0.6, resetTime: sliding7d, observedAt: replayNow - 60_000 },
+          },
+        },
+      ],
+      providerQuota: {
+        google: {
+          fiveHour: { remainingFraction: 1, resetTime: sliding5h, observedAt: replayNow - 60_000 },
+          weekly: { remainingFraction: 1, resetTime: sliding7d, observedAt: replayNow - 60_000 },
+        },
+        claude: {
+          fiveHour: { remainingFraction: 0.4, resetTime: sliding5h, observedAt: replayNow - 60_000 },
+          weekly: { remainingFraction: 0.6, resetTime: sliding7d, observedAt: replayNow - 60_000 },
+        },
+      },
+      unavailableReason: null,
+      tierName: 'Google AI Pro',
+      accountEmail: null,
+      updateInfo: null,
+    };
+
+    const stdin = {
+      model: { id: 'orchestrator-argon', display_name: 'Orchestrator (Argon)' },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.9737315, reset_time: real5h },
+        'gemini-weekly': { remaining_fraction: 0.4745181, reset_time: realWeekly },
+        '3p-5h': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0 },
+        '3p-weekly': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0 },
+      },
+    };
+
+    const merged = mergeAgyQuotaProbe(probe, stdin, replayNow);
+    const out = agyQuotaExtraLines({
+      config: mergeConfig({ display: { quotaStyle: 'table' } }),
+      now: replayNow,
+      width: 120,
+      unicode: true,
+      agyQuota: merged,
+    }).map(stripAnsi).join('\n');
+
+    assert.match(out, /Google 5h\s+\S+\s+97\.37%\s+~3h42m\s+│\s+Claude 5h\s+\S+\s+100\.00%$/m);
+    assert.match(out, /Google week\s+\S+\s+47\.45%\s+~5d18h5m\s+│\s+Claude week\s+\S+\s+100\.00%$/m);
+    assert.doesNotMatch(out, /Argon/);
+  });
+
+  test('renderProviderTable guards real model consumption against false-full providerQuota while honoring native confirmed full and cross-cycle resets', async () => {
+    const { agyQuotaExtraLines } = await import('../src/render/quota-table.ts');
+    const { mergeConfig } = await import('../src/config.ts');
+    const { stripAnsi } = await import('../src/render/ansi.ts');
+
+    const config = mergeConfig({ display: { quotaStyle: 'table' } });
+    const render = (agyQuota) => agyQuotaExtraLines({
+      config,
+      now,
+      width: 120,
+      unicode: true,
+      agyQuota,
+    }).map(stripAnsi).join('\n');
+
+    const slidingWeekly = new Date(now + 7 * 86400_000).toISOString();
+    const baseModels = [{
+      id: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon (XHigh)',
+      modelProvider: 'MODEL_PROVIDER_GOOGLE',
+      remainingFraction: 0.4811,
+      resetTime: weeklyReset,
+      windows: {
+        weekly: { remainingFraction: 0.4811, resetTime: weeklyReset, observedAt: now },
+      },
+    }];
+
+    // 1. False-full providerQuota (sliding resetTime OR cloud resetTime:null without disabled:false) inside cycle must not hide 48.11% model consumption
+    for (const candidateSummary of [
+      { remainingFraction: 1, resetTime: slidingWeekly, observedAt: now },
+      { remainingFraction: 1, resetTime: slidingWeekly, observedAt: now + 1 },
+      { remainingFraction: 1, resetTime: slidingWeekly, observedAt: now + 60_000 },
+      { remainingFraction: 1, resetTime: null, observedAt: now },
+      { remainingFraction: 1, resetTime: null, observedAt: now + 60_000 },
+    ]) {
+      const defended = render({
+        models: baseModels,
+        providerQuota: {
+          google: {
+            weekly: candidateSummary,
+          },
+        },
+        unavailableReason: null,
+        tierName: null,
+        accountEmail: null,
+        updateInfo: null,
+      });
+      assert.match(defended, /Google week\s+\S+\s+48\.11%\s+~5d/, `summary=${JSON.stringify(candidateSummary)} inside cycle must not pierce defense`);
+    }
+
+    // 2. Native confirmed full sentinel (resetTime: null, disabled: false) still overrides to 100.00%
+    const nativeFull = render({
+      models: baseModels,
+      providerQuota: {
+        google: {
+          weekly: { remainingFraction: 1, resetTime: null, disabled: false, observedAt: now },
+        },
+      },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    });
+    assert.match(nativeFull, /Google week\s+██████\s+100\.00%/);
+
+    // 3. Cross-cycle reset (summary observedAt >= modelWin.resetTime) or expired/full modelWin overrides to 100.00%
+    for (const resetTime of [slidingWeekly, null]) {
+      const crossedReset = render({
+        models: baseModels,
+        providerQuota: {
+          google: {
+            weekly: { remainingFraction: 1, resetTime, observedAt: Date.parse(weeklyReset) },
+          },
+        },
+        unavailableReason: null,
+        tierName: null,
+        accountEmail: null,
+        updateInfo: null,
+      });
+      assert.match(crossedReset, /Google week\s+██████\s+100\.00%/);
+    }
+
+    const expiredModelReset = render({
+      models: [{
+        ...baseModels[0],
+        resetTime: new Date(now - 1_000).toISOString(),
+        windows: {
+          weekly: { remainingFraction: 0.4811, resetTime: new Date(now - 1_000).toISOString(), observedAt: now - 60_000 },
+        },
+      }],
+      providerQuota: {
+        google: {
+          weekly: { remainingFraction: 1, resetTime: null, observedAt: now },
+        },
+      },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    });
+    assert.match(expiredModelReset, /Google week\s+██████\s+100\.00%/);
+
+    const noConsumptionModel = render({
+      models: [],
+      providerQuota: {
+        google: {
+          weekly: { remainingFraction: 1, resetTime: null, observedAt: now },
+        },
+      },
+      unavailableReason: null,
+      tierName: null,
+      accountEmail: null,
+      updateInfo: null,
+    });
+    assert.match(noConsumptionModel, /Google week\s+██████\s+100\.00%/);
+  });
+
+  test('agyQuotaToUsageData defends minimal mode against false-full providerQuota using matched or sibling provider models', () => {
+    const slidingFive = new Date(now + 5 * 3600_000).toISOString();
+    const slidingWeekly = new Date(now + 7 * 86400_000).toISOString();
+
+    const neonModel = {
+      id: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon (XHigh)',
+      modelProvider: 'MODEL_PROVIDER_GOOGLE',
+      remainingFraction: 0.4811,
+      resetTime: weeklyReset,
+      windows: {
+        fiveHour: { remainingFraction: 0.82, resetTime: fiveHourReset, observedAt: now },
+        weekly: { remainingFraction: 0.4811, resetTime: weeklyReset, observedAt: now },
+      },
+    };
+    const imageModel = {
+      id: 'gemini-3-pro-image',
+      displayName: 'Gemini 3 Pro Image',
+      modelProvider: 'MODEL_PROVIDER_GOOGLE',
+      remainingFraction: 0.01,
+      resetTime: weeklyReset,
+      windows: {
+        fiveHour: { remainingFraction: 0.01, resetTime: fiveHourReset, observedAt: now },
+        weekly: { remainingFraction: 0.01, resetTime: weeklyReset, observedAt: now },
+      },
+    };
+    const falseFullPq = {
+      google: {
+        fiveHour: { remainingFraction: 1, resetTime: slidingFive, observedAt: now + 60_000 },
+        weekly: { remainingFraction: 1, resetTime: slidingWeekly, observedAt: now + 60_000 },
+      },
+    };
+
+    // 1. Direct matched model beats in-cycle false-full providerQuota
+    const directUsage = agyQuotaToUsageData(
+      {
+        models: [neonModel, imageModel],
+        providerQuota: falseFullPq,
+        unavailableReason: null,
+        tierName: 'Pro',
+        accountEmail: null,
+        updateInfo: null,
+      },
+      { model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon (XHigh)' } },
+      now,
+    );
+    assert.equal(directUsage?.fiveHour, 18);
+    assert.equal(directUsage?.sevenDay, 52);
+    assert.equal(directUsage?.sevenDayRemainingExact, 48.11);
+    assert.equal(directUsage?.sevenDayResetAt?.toISOString(), weeklyReset);
+
+    // 2. Sibling provider model (orchestrator-argon active, consumption on gemini-4-neon; image model excluded)
+    const siblingUsage = agyQuotaToUsageData(
+      {
+        models: [
+          {
+            id: 'orchestrator-argon',
+            displayName: 'Orchestrator (Argon)',
+            modelProvider: 'MODEL_PROVIDER_GOOGLE',
+            remainingFraction: 1,
+            resetTime: slidingWeekly,
+            windows: {
+              fiveHour: { remainingFraction: 1, resetTime: slidingFive, observedAt: now },
+              weekly: { remainingFraction: 1, resetTime: slidingWeekly, observedAt: now },
+            },
+          },
+          neonModel,
+          imageModel,
+        ],
+        providerQuota: falseFullPq,
+        unavailableReason: null,
+        tierName: 'Pro',
+        accountEmail: null,
+        updateInfo: null,
+      },
+      { model: { id: 'orchestrator-argon', display_name: 'Orchestrator (Argon)' } },
+      now,
+    );
+    assert.equal(siblingUsage?.fiveHour, 18);
+    assert.equal(siblingUsage?.sevenDay, 52);
+    assert.equal(siblingUsage?.sevenDayRemainingExact, 48.11);
+    assert.equal(siblingUsage?.sevenDayLabel, undefined);
+
+    // 3. Authoritative non-full summary still wins over model window
+    const authUsage = agyQuotaToUsageData(
+      {
+        models: [neonModel],
+        providerQuota: {
+          google: {
+            weekly: { remainingFraction: 0.9906, resetTime: weeklyReset, observedAt: now },
+          },
+        },
+        unavailableReason: null,
+        tierName: 'Pro',
+        accountEmail: null,
+        updateInfo: null,
+      },
+      { model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon (XHigh)' } },
+      now,
+    );
+    assert.equal(authUsage?.sevenDayRemainingExact, 99.06);
+
+    // 4. Native confirmed full sentinel (resetTime: null, disabled: false) still wins
+    const nativeFullUsage = agyQuotaToUsageData(
+      {
+        models: [neonModel],
+        providerQuota: {
+          google: {
+            fiveHour: { remainingFraction: 1, resetTime: null, disabled: false, observedAt: now },
+            weekly: { remainingFraction: 1, resetTime: null, disabled: false, observedAt: now },
+          },
+        },
+        unavailableReason: null,
+        tierName: 'Pro',
+        accountEmail: null,
+        updateInfo: null,
+      },
+      { model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon (XHigh)' } },
+      now,
+    );
+    assert.equal(nativeFullUsage?.fiveHour, 0);
+    assert.equal(nativeFullUsage?.sevenDay, 0);
+    assert.equal(nativeFullUsage?.sevenDayResetAt, null);
+
+    // 5. Cloud full bucket with resetTime: null (disabled undefined) must NOT spoof native sentinel inside cycle
+    const cloudNullResetBlocked = agyQuotaToUsageData(
+      {
+        models: [neonModel],
+        providerQuota: {
+          google: {
+            fiveHour: { remainingFraction: 1, resetTime: null, observedAt: now },
+            weekly: { remainingFraction: 1, resetTime: null, observedAt: now },
+          },
+        },
+        unavailableReason: null,
+        tierName: 'Pro',
+        accountEmail: null,
+        updateInfo: null,
+      },
+      { model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon (XHigh)' } },
+      now,
+    );
+    assert.equal(cloudNullResetBlocked?.fiveHour, 18);
+    assert.equal(cloudNullResetBlocked?.sevenDay, 52);
+    assert.equal(cloudNullResetBlocked?.sevenDayRemainingExact, 48.11);
+
+    // 6. Cloud resetTime: null still returns 100% across cycle boundary or when model has no live consumption
+    const cloudNullResetCrossed = agyQuotaToUsageData(
+      {
+        models: [neonModel],
+        providerQuota: {
+          google: {
+            weekly: { remainingFraction: 1, resetTime: null, observedAt: Date.parse(weeklyReset) },
+          },
+        },
+        unavailableReason: null,
+        tierName: 'Pro',
+        accountEmail: null,
+        updateInfo: null,
+      },
+      { model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon (XHigh)' } },
+      now,
+    );
+    assert.equal(cloudNullResetCrossed?.sevenDay, 0);
+    assert.equal(cloudNullResetCrossed?.sevenDayRemainingExact, 100);
+
+    const cloudNullResetExpiredModel = agyQuotaToUsageData(
+      {
+        models: [{
+          ...neonModel,
+          resetTime: new Date(now - 1_000).toISOString(),
+          windows: {
+            weekly: { remainingFraction: 0.4811, resetTime: new Date(now - 1_000).toISOString(), observedAt: now - 60_000 },
+          },
+        }],
+        providerQuota: {
+          google: {
+            weekly: { remainingFraction: 1, resetTime: null, observedAt: now },
+          },
+        },
+        unavailableReason: null,
+        tierName: 'Pro',
+        accountEmail: null,
+        updateInfo: null,
+      },
+      { model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon (XHigh)' } },
+      now,
+    );
+    assert.equal(cloudNullResetExpiredModel?.sevenDay, 0);
+    assert.equal(cloudNullResetExpiredModel?.sevenDayRemainingExact, 100);
+
+    const cloudNullResetNoModels = agyQuotaToUsageData(
+      {
+        models: [],
+        providerQuota: {
+          google: {
+            weekly: { remainingFraction: 1, resetTime: null, observedAt: now },
+          },
+        },
+        unavailableReason: null,
+        tierName: 'Pro',
+        accountEmail: null,
+        updateInfo: null,
+      },
+      { model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon (XHigh)' } },
+      now,
+    );
+    assert.equal(cloudNullResetNoModels?.sevenDay, 0);
+    assert.equal(cloudNullResetNoModels?.sevenDayRemainingExact, 100);
+  });
 });

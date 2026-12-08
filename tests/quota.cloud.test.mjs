@@ -284,6 +284,122 @@ describe('quota / cloud', () => {
       assert.equal(backfillProviderQuotaFromModels(models, null, now), null);
     });
 
+    test('backfill rejects false-full or expired summaries in favor of real model consumption while preserving disabled and authoritative partial summaries', () => {
+      const now = Date.parse('2026-12-08T08:00:00Z');
+      const liveWeeklyReset = new Date(now + 5 * 24 * 3600_000).toISOString();
+      const slidingFullReset = new Date(now + 7 * 24 * 3600_000).toISOString();
+      const liveFiveReset = new Date(now + 4 * 3600_000).toISOString();
+      const expiredReset = new Date(now - 60_000).toISOString();
+
+      // 1. False-full summary (1.0) vs real model consumption (0.4811) -> picks 0.4811
+      const googleModels = [{
+        id: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon (XHigh)',
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+        remainingFraction: 0.4811,
+        windows: {
+          weekly: { remainingFraction: 0.4811, resetTime: liveWeeklyReset, observedAt: now },
+          fiveHour: { remainingFraction: 0.5, resetTime: liveFiveReset, observedAt: now },
+        },
+      }];
+      const falseFullSummary = {
+        google: {
+          weekly: { remainingFraction: 1, resetTime: slidingFullReset, observedAt: now },
+          fiveHour: { remainingFraction: 1, resetTime: null, disabled: true, observedAt: now },
+        },
+      };
+      const resolvedFalseFull = backfillProviderQuotaFromModels(googleModels, falseFullSummary, now);
+      assert.equal(resolvedFalseFull.google.weekly.remainingFraction, 0.4811);
+      assert.equal(resolvedFalseFull.google.weekly.resetTime, liveWeeklyReset);
+      assert.equal(resolvedFalseFull.google.fiveHour.disabled, true, 'disabled 5h summary must stay disabled');
+      assert.equal(resolvedFalseFull.google.fiveHour.remainingFraction, 1);
+
+      // 2. Expired summary falls back to live model window (and drops when no live model exists)
+      const expiredSummary = {
+        google: {
+          weekly: { remainingFraction: 0.8, resetTime: expiredReset, observedAt: now - 120_000 },
+        },
+        claude: {
+          weekly: { remainingFraction: 0.7, resetTime: expiredReset, observedAt: now - 120_000 },
+        },
+      };
+      const resolvedExpired = backfillProviderQuotaFromModels(googleModels, expiredSummary, now);
+      assert.equal(resolvedExpired.google.weekly.remainingFraction, 0.4811);
+      assert.equal(resolvedExpired.claude, undefined, 'expired summary without live models must be dropped');
+
+      // 3. Authoritative non-full summary (0.9906) still beats model (0.9)
+      const authoritativeModels = [{
+        id: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon (XHigh)',
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+        remainingFraction: 0.9,
+        windows: { weekly: { remainingFraction: 0.9, resetTime: liveWeeklyReset, observedAt: now } },
+      }];
+      const authoritativeSummary = {
+        google: { weekly: { remainingFraction: 0.9906, resetTime: liveWeeklyReset, observedAt: now } },
+      };
+      const resolvedAuth = backfillProviderQuotaFromModels(authoritativeModels, authoritativeSummary, now);
+      assert.equal(resolvedAuth.google.weekly.remainingFraction, 0.9906);
+    });
+
+    test('backfill drops sibling false-full window from a contradicted summary while keeping genuine full or partial summaries', () => {
+      const now = Date.parse('2026-12-08T08:00:00Z');
+      const liveFiveReset = new Date(now + 3 * 3600_000).toISOString();
+      const slidingFiveReset = new Date(now + 5 * 3600_000).toISOString();
+      const slidingWeeklyReset = new Date(now + 7 * 24 * 3600_000).toISOString();
+
+      // 1. Contradicted summary: aicode reports 1.0 for both fiveHour & weekly while live model reports fiveHour=0.33 (no weekly)
+      const consumedFiveModels = [{
+        id: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon (XHigh)',
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+        remainingFraction: 0.33,
+        windows: {
+          fiveHour: { remainingFraction: 0.33, resetTime: liveFiveReset, observedAt: now },
+        },
+      }];
+      const staleFullSummary = {
+        google: {
+          fiveHour: { remainingFraction: 1, resetTime: slidingFiveReset, observedAt: now },
+          weekly: { remainingFraction: 1, resetTime: slidingWeeklyReset, observedAt: now },
+        },
+        claude: {
+          fiveHour: { remainingFraction: 1, resetTime: null, observedAt: now },
+          weekly: { remainingFraction: 1, resetTime: null, observedAt: now },
+        },
+      };
+      const contradicted = backfillProviderQuotaFromModels(consumedFiveModels, staleFullSummary, now);
+      assert.equal(contradicted.google.fiveHour.remainingFraction, 0.33);
+      assert.equal(contradicted.google.weekly, undefined, 'sibling false 100% weekly from contradicted summary must be dropped');
+      assert.equal(contradicted.claude.fiveHour.remainingFraction, 1, 'unrelated claude provider must stay untouched');
+      assert.equal(contradicted.claude.weekly.remainingFraction, 1);
+
+      // 2. Consistent full model (1.0) keeps sibling full weekly from summary
+      const fullFiveModels = [{
+        id: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon (XHigh)',
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+        remainingFraction: 1,
+        windows: {
+          fiveHour: { remainingFraction: 1, resetTime: slidingFiveReset, observedAt: now },
+        },
+      }];
+      const consistentFull = backfillProviderQuotaFromModels(fullFiveModels, staleFullSummary, now);
+      assert.equal(consistentFull.google.fiveHour.remainingFraction, 1);
+      assert.equal(consistentFull.google.weekly.remainingFraction, 1);
+
+      // 3. Partial weekly (< 1) in summary is still kept even if fiveHour was contradicted
+      const partialWeeklySummary = {
+        google: {
+          fiveHour: { remainingFraction: 1, resetTime: slidingFiveReset, observedAt: now },
+          weekly: { remainingFraction: 0.72, resetTime: slidingWeeklyReset, observedAt: now },
+        },
+      };
+      const partialWeekly = backfillProviderQuotaFromModels(consumedFiveModels, partialWeeklySummary, now);
+      assert.equal(partialWeekly.google.fiveHour.remainingFraction, 0.33);
+      assert.equal(partialWeekly.google.weekly.remainingFraction, 0.72);
+    });
+
     test('keeps normalized image quotas independent when deriving conversational provider windows', () => {
       const now = Date.parse('2026-11-19T10:00:00Z');
       const resetTime = '2026-11-22T10:00:00Z';
@@ -547,6 +663,189 @@ describe('quota / cloud', () => {
       assert.ok(parsed?.claude);
       assert.equal(parsed.claude.weekly.remainingFraction, 0.99634284);
       assert.equal(parsed.claude.fiveHour.remainingFraction, 0.9798667);
+    });
+
+    test('keeps Gemini group buckets under google when displayName mentions Orchestrator (Argon) and splits mixed gemini/argon buckets cleanly', () => {
+      const reset5h = '2026-12-08T13:00:00Z';
+      const resetWeekly = '2026-12-14T02:05:00Z';
+
+      // Case 1: GEMINI MODELS group mentioning Orchestrator (Argon) in displayName
+      const orchGroupParsed = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'GEMINI MODELS (Gemini 4 Neon, Orchestrator (Argon))',
+            buckets: [
+              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9737315, resetTime: reset5h },
+              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.4745181, resetTime: resetWeekly },
+            ],
+          },
+        ],
+      });
+      assert.ok(orchGroupParsed?.google, 'gemini buckets must stay under google');
+      assert.equal(orchGroupParsed.google.fiveHour.remainingFraction, 0.9737315);
+      assert.equal(orchGroupParsed.google.weekly.remainingFraction, 0.4745181);
+      assert.equal(orchGroupParsed.argon, undefined, 'must not fabricate argon group from Orchestrator (Argon)');
+
+      // Case 2: Mixed group containing both gemini-* and *argon* buckets routes each bucket to its own provider
+      const mixedParsed = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.88, resetTime: reset5h },
+              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.52, resetTime: resetWeekly },
+              { bucketId: 'gemini-argon-wtu-weekly', window: 'weekly', remainingFraction: 0.64, resetTime: resetWeekly },
+            ],
+          },
+        ],
+      });
+      assert.equal(mixedParsed?.google?.fiveHour?.remainingFraction, 0.88);
+      assert.equal(mixedParsed?.google?.weekly?.remainingFraction, 0.52);
+      assert.equal(mixedParsed?.argon?.weekly?.remainingFraction, 0.64);
+      assert.equal(mixedParsed?.argon?.fiveHour, undefined);
+
+      // Case 3: Standalone Gemini 4 Argon group remains backward compatible
+      const standaloneArgon = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Gemini 4 Argon',
+            buckets: [
+              { bucketId: 'gemini-argon-wtu-weekly', window: 'weekly', remainingFraction: 0.72, resetTime: resetWeekly },
+            ],
+          },
+        ],
+      });
+      assert.equal(standaloneArgon?.argon?.weekly?.remainingFraction, 0.72);
+      assert.equal(standaloneArgon?.google, undefined);
+    });
+
+    test('parses case-insensitive bucketId/window labels, routes orchestrator-argon buckets to google, and guards 3p groups from argon misrouting', () => {
+      const reset5h = '2026-12-08T13:00:00Z';
+      const resetWeekly = '2026-12-14T02:05:00Z';
+
+      // 1. Uppercase bucketId without explicit window field (including disabled 5h bucket)
+      const upperParsed = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'GEMINI-5H', remainingFraction: 0.91, resetTime: reset5h },
+              { bucketId: 'GEMINI-WEEKLY', remainingFraction: 0.44, resetTime: resetWeekly },
+            ],
+          },
+          {
+            displayName: 'Claude and GPT',
+            buckets: [
+              { bucketId: '3P-WEEKLY', remainingFraction: 0, resetTime: resetWeekly },
+              { bucketId: '3P-5H', disabled: true, remainingFraction: 1 },
+            ],
+          },
+        ],
+      });
+      assert.equal(upperParsed?.google?.fiveHour?.remainingFraction, 0.91);
+      assert.equal(upperParsed?.google?.weekly?.remainingFraction, 0.44);
+      assert.equal(upperParsed?.claude?.weekly?.remainingFraction, 0);
+      assert.equal(upperParsed?.claude?.fiveHour?.disabled, true);
+
+      // 2. Lowercase 'gemini-fivehour' without explicit window field
+      const lowerFiveHour = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-fivehour', remainingFraction: 0.77, resetTime: reset5h },
+            ],
+          },
+        ],
+      });
+      assert.equal(lowerFiveHour?.google?.fiveHour?.remainingFraction, 0.77);
+
+      // 3. 'orchestrator-argon-weekly' bucket routes to google, not argon
+      const orchBucketParsed = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Agent Models',
+            buckets: [
+              { bucketId: 'orchestrator-argon-weekly', window: 'WEEKLY', remainingFraction: 0.63, resetTime: resetWeekly },
+            ],
+          },
+        ],
+      });
+      assert.equal(orchBucketParsed?.google?.weekly?.remainingFraction, 0.63);
+      assert.equal(orchBucketParsed?.argon, undefined);
+
+      // 4. Group containing 3p-* buckets is not misrouted to argon even if displayName mentions argon
+      const thirdPartyGroup = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Claude & Argon Comparison',
+            buckets: [
+              { bucketId: '3p-5h', window: '5H', remainingFraction: 0.85, resetTime: reset5h },
+              { bucketId: '3p-weekly', window: 'WEEKLY', remainingFraction: 0.55, resetTime: resetWeekly },
+            ],
+          },
+        ],
+      });
+      assert.equal(thirdPartyGroup?.claude?.fiveHour?.remainingFraction, 0.85);
+      assert.equal(thirdPartyGroup?.claude?.weekly?.remainingFraction, 0.55);
+      assert.equal(thirdPartyGroup?.argon, undefined);
+    });
+
+    test('accepts confirmed full buckets with omitted or epoch resetTime without overwriting constrained buckets and ignores non-full buckets without resetTime', () => {
+      const observedAt = Date.parse('2026-12-08T08:00:00Z');
+      const liveReset = '2026-12-14T02:05:00Z';
+
+      // 1. Proto3 omits resetTime (or uses Unix epoch) on full buckets (remainingFraction === 1)
+      const fullOnly = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Claude and GPT models',
+            buckets: [
+              { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 1 },
+              { bucketId: '3p-5h', window: '5h', remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z' },
+            ],
+          },
+        ],
+      }, observedAt);
+      assert.deepEqual(fullOnly, {
+        claude: {
+          weekly: { remainingFraction: 1, resetTime: null, observedAt },
+          fiveHour: { remainingFraction: 1, resetTime: null, observedAt },
+        },
+      });
+
+      // 2. Confirmed full bucket must not overwrite an existing < 1 bucket in the same group (either order)
+      const constrainedFirst = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-pro-weekly', window: 'weekly', remainingFraction: 0.48, resetTime: liveReset },
+              { bucketId: 'gemini-flash-weekly', window: 'weekly', remainingFraction: 1 },
+              { bucketId: 'gemini-flash-5h', window: '5h', remainingFraction: 1 },
+              { bucketId: 'gemini-pro-5h', window: '5h', remainingFraction: 0.62, resetTime: liveReset },
+            ],
+          },
+        ],
+      }, observedAt);
+      assert.equal(constrainedFirst?.google?.weekly?.remainingFraction, 0.48);
+      assert.equal(constrainedFirst?.google?.weekly?.resetTime, liveReset);
+      assert.equal(constrainedFirst?.google?.fiveHour?.remainingFraction, 0.62);
+      assert.equal(constrainedFirst?.google?.fiveHour?.resetTime, liveReset);
+
+      // 3. Non-full buckets lacking a valid resetTime remain ignored
+      const missingResetNonFull = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Claude and GPT models',
+            buckets: [
+              { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.5 },
+              { bucketId: '3p-5h', window: '5h' },
+            ],
+          },
+        ],
+      }, observedAt);
+      assert.equal(missingResetNonFull, null);
     });
   });
 

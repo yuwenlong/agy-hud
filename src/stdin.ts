@@ -46,10 +46,15 @@ export function isContextUnreported(stdin: StdinData): boolean {
 
 export function humanizeModelId(modelId: string | undefined): string {
   if (!modelId || typeof modelId !== 'string') return '';
-  let m = /^gemini-([\d.]+)-(flash|pro|argon|hydrogen)(?:-(.+))?$/i.exec(modelId);
+  let m = /^gemini-([\d.]+)-(flash|pro|argon|hydrogen|neon|carbon)(?:-(.+))?$/i.exec(modelId);
   if (m) {
     const fam = m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();
     return `Gemini ${m[1]} ${fam}`;
+  }
+  m = /^orchestrator-([a-z0-9]+)(?:-(.+))?$/i.exec(modelId);
+  if (m) {
+    const variant = m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase();
+    return `Orchestrator (${variant})`;
   }
   m = /^claude-(sonnet|opus|haiku)-(\d+)-(\d+)(?:-(.+))?$/i.exec(modelId);
   if (m) {

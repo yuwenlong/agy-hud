@@ -9,7 +9,9 @@ const {
   resolveDeprecatedIds,
   classifyQuotaWindow,
   mergeQuotaWindows,
+  pickAnchoredWindow,
   pickCriticalWindow,
+  modelProviderKey,
 } = quotaModule;
 
 describe('quota / models', () => {
@@ -349,6 +351,69 @@ describe('quota / models', () => {
       assert.equal(pickCriticalWindow({ weekly }).window, 'weekly');
       assert.equal(pickCriticalWindow({}), null);
       assert.equal(pickCriticalWindow(null), null);
+    });
+  });
+
+  describe('pickAnchoredWindow', () => {
+    test('prefers active real consumption over a cached sliding full window with a later resetTime', () => {
+      const now = Date.parse('2026-12-08T08:00:00Z');
+      const slidingFull = {
+        remainingFraction: 1,
+        resetTime: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        observedAt: now - 60_000,
+      };
+      const anchoredConsumption = {
+        remainingFraction: 0.4811,
+        resetTime: new Date(now + (5 * 24 * 60 + 18 * 60 + 5) * 60 * 1000).toISOString(),
+        observedAt: now,
+      };
+
+      const picked = pickAnchoredWindow(slidingFull, anchoredConsumption, now);
+      assert.equal(picked.remainingFraction, 0.4811);
+      assert.equal(picked.resetTime, anchoredConsumption.resetTime);
+
+      // Expired consumption must not replace a live cached full window
+      const expiredConsumption = {
+        remainingFraction: 0.4811,
+        resetTime: new Date(now - 60_000).toISOString(),
+        observedAt: now,
+      };
+      const keptFull = pickAnchoredWindow(slidingFull, expiredConsumption, now);
+      assert.equal(keptFull.remainingFraction, 1);
+      assert.equal(keptFull.resetTime, slidingFull.resetTime);
+    });
+
+    test('adopts a new full cycle after an earlier depleted cycle resets', () => {
+      const now = Date.parse('2026-12-08T08:00:00Z');
+      const depletedOld = {
+        remainingFraction: 0,
+        resetTime: new Date(now + 60 * 60 * 1000).toISOString(),
+        observedAt: now - 60_000,
+      };
+      const resetFull = {
+        remainingFraction: 1,
+        resetTime: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        observedAt: now,
+      };
+
+      const picked = pickAnchoredWindow(depletedOld, resetFull, now);
+      assert.equal(picked.remainingFraction, 1);
+      assert.equal(picked.resetTime, resetFull.resetTime);
+    });
+  });
+
+  describe('modelProviderKey', () => {
+    test('routes Orchestrator variants to google while keeping Gemini 4 Argon on argon', () => {
+      assert.equal(modelProviderKey({ id: 'orchestrator-argon', displayName: 'Orchestrator (Argon)', modelProvider: 'MODEL_PROVIDER_GOOGLE' }), 'google');
+      assert.equal(modelProviderKey({ id: 'orchestrator-argon', displayName: 'Orchestrator (Argon)', modelProvider: null }), 'google');
+      assert.equal(modelProviderKey({ id: 'orchestrator-neon', displayName: 'Orchestrator (Neon)', modelProvider: null }), 'google');
+      assert.equal(modelProviderKey({ id: 'orchestrator-carbon', displayName: 'Orchestrator (Carbon)', modelProvider: null }), 'google');
+      assert.equal(modelProviderKey({ id: 'gemini-4-argon', displayName: 'Gemini 4 Argon (Medium)', modelProvider: 'MODEL_PROVIDER_GOOGLE' }), 'argon');
+      assert.equal(modelProviderKey({ id: 'gemini-4-neon', displayName: 'Gemini 4 Neon (XHigh)', modelProvider: 'MODEL_PROVIDER_GOOGLE' }), 'google');
+      assert.equal(modelProviderKey({ id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon (High)', modelProvider: null }), 'google');
+      assert.equal(modelProviderKey({ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen (XHigh)', modelProvider: null }), 'google');
+      assert.equal(modelProviderKey({ id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5 (High)', modelProvider: null }), 'claude');
+      assert.equal(modelProviderKey({ id: 'claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5 (High)', modelProvider: null }), 'claude');
     });
   });
 });
