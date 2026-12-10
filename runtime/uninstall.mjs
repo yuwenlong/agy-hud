@@ -61,6 +61,7 @@ export function removeExtraFiles(root) {
     path.join(root, 'agy-hud-payload.json'),
     path.join(root, 'agy-hud-token.json'),
     path.join(root, 'agy-hud-quota-cache.json'),
+    path.join(root, 'agy-hud-quota-cache.json.refresh-attempt.json'),
     path.join(root, 'agy-hud-update-status.json'),
     path.join(root, 'agy-hud-error.log'),
     path.join(root, 'daily-cost.json'),

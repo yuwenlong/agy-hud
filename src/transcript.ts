@@ -1379,8 +1379,14 @@ const CURSORS_KEPT = 32;
 const CURSOR_PARSER_VERSION = 4;
 const STALE_TMP_AGE_MS = 60 * 1000;
 const CHUNK_BYTES = 1 << 20;
-const CHECKPOINT_BYTES = 32 << 20;
+const CHECKPOINT_BYTES = 2 << 20;
+export const DEFAULT_PARSE_TIME_BUDGET_MS = 1_500;
 const NEWLINE = 0x0a;
+
+export interface ParseTranscriptOptions {
+  timeBudgetMs?: number;
+  now?: () => number;
+}
 
 let hudVersion: string | undefined;
 function getHudVersion(): string {
@@ -1491,20 +1497,26 @@ async function readLines(
   file: fs.promises.FileHandle,
   start: number,
   onLine: (line: string, end: number) => void,
-): Promise<{ end: number; rest: string }> {
+  shouldStop?: () => boolean,
+): Promise<{ end: number; rest: string; truncated: boolean }> {
   const buffer = Buffer.alloc(CHUNK_BYTES);
   let pending: Buffer[] = [];
   let end = start;
   let position = start;
+  let stopRequested = false;
   while (true) {
     let bytesRead: number;
     try {
-      ({ bytesRead } = await file.read(buffer, 0, CHUNK_BYTES, position));
+      ({ bytesRead } = await file.read(buffer, 0, stopRequested ? 1 : CHUNK_BYTES, position));
     } catch (err) {
       debug('Transcript read failed:', err instanceof Error ? err.message : err);
+      if (stopRequested) return { end, rest: '', truncated: true };
       break;
     }
     if (bytesRead === 0) break;
+    if (stopRequested) {
+      return { end, rest: '', truncated: true };
+    }
     const chunk = buffer.subarray(0, bytesRead);
     let from = 0;
     let newline: number;
@@ -1514,11 +1526,18 @@ async function readLines(
       onLine((pending.length > 0 ? Buffer.concat([...pending, piece]) : piece).toString('utf8'), end);
       pending = [];
       from = newline + 1;
+      if (end > start && shouldStop?.()) {
+        if (from < bytesRead) {
+          return { end, rest: '', truncated: true };
+        }
+        stopRequested = true;
+        break;
+      }
     }
     if (from < bytesRead) pending.push(Buffer.from(chunk.subarray(from)));
     position += bytesRead;
   }
-  return { end, rest: Buffer.concat(pending).toString('utf8') };
+  return { end, rest: Buffer.concat(pending).toString('utf8'), truncated: false };
 }
 
 async function parseFrom(
@@ -1528,15 +1547,31 @@ async function parseFrom(
   save: (parser: Parser, offset: number) => void,
   todoFiles?: string[],
   fileMtimeMs?: number,
+  options?: ParseTranscriptOptions,
 ): Promise<TranscriptData> {
   let saved = offset;
-  const { end, rest } = await readLines(file, offset, (line, lineEnd) => {
-    parser.line(line);
-    if (lineEnd - saved >= CHECKPOINT_BYTES) {
-      save(parser, lineEnd);
-      saved = lineEnd;
-    }
-  });
+  const timeBudgetMs = options?.timeBudgetMs ?? DEFAULT_PARSE_TIME_BUDGET_MS;
+  const clock = options?.now ?? Date.now;
+  const hasBudget = typeof timeBudgetMs === 'number' && Number.isFinite(timeBudgetMs) && timeBudgetMs > 0;
+  const startedAt = hasBudget ? clock() : 0;
+  const shouldStop = hasBudget ? () => clock() - startedAt >= timeBudgetMs : undefined;
+
+  const { end, rest, truncated } = await readLines(
+    file,
+    offset,
+    (line, lineEnd) => {
+      parser.line(line);
+      if (lineEnd - saved >= CHECKPOINT_BYTES) {
+        save(parser, lineEnd);
+        saved = lineEnd;
+      }
+    },
+    shouldStop,
+  );
+  if (truncated) {
+    if (end > saved) save(parser, end);
+    return parser.finish(todoFiles, undefined);
+  }
   let settledTail = false;
   let effectiveMtimeMs: number | undefined = fileMtimeMs;
   if (end > offset && parser.hasPendingAgyPlanner()) {
@@ -1566,6 +1601,7 @@ export async function parseTranscript(
   transcriptPath: string,
   dataDir: string,
   todoFiles?: string[],
+  options?: ParseTranscriptOptions,
 ): Promise<TranscriptData> {
   let file: fs.promises.FileHandle;
   try {
@@ -1582,12 +1618,12 @@ export async function parseTranscript(
     const cursor = readCursor(cursorFile);
     if (cursor && (await resumes(file, stat, cursor))) {
       try {
-        return await parseFrom(file, Parser.load(cursor.state), cursor.offset, save, todoFiles, stat.mtimeMs);
+        return await parseFrom(file, Parser.load(cursor.state), cursor.offset, save, todoFiles, stat.mtimeMs, options);
       } catch (err) {
         debug('Saved transcript state unusable, rereading:', err instanceof Error ? err.message : err);
       }
     }
-    return await parseFrom(file, new Parser(), 0, save, todoFiles, stat.mtimeMs);
+    return await parseFrom(file, new Parser(), 0, save, todoFiles, stat.mtimeMs, options);
   } catch (err) {
     debug('Transcript read failed:', err instanceof Error ? err.message : err);
     return emptyTranscript();

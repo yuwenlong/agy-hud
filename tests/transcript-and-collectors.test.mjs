@@ -1041,6 +1041,116 @@ describe('transcript / Claude + Antigravity JSONL & incremental cursor resume', 
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('parseTranscript pauses on timeBudgetMs, persists checkpoint cursor without mid-file mtimeMs speed pollution, and resumes identically to full scan', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-time-budget-'));
+    try {
+      const txPath = path.join(tmp, 'multi-step.jsonl');
+      const refDataDir = path.join(tmp, 'data-ref');
+      const budgetDataDir = path.join(tmp, 'data-budget');
+
+      const lines = [
+        // Line 1: mid-file plain-text PLANNER_RESPONSE (no tool_calls) - MUST NOT be settled with file mtimeMs on truncation!
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          step_index: 1,
+          created_at: '2026-12-08T10:00:00Z',
+          model: 'gemini-3-pro',
+          input_tokens: 500,
+          output_tokens: 200,
+          content: 'Mid-conversation plain reply.',
+        }),
+        // Line 2: subsequent USER_INPUT clears pending from line 1
+        JSON.stringify({
+          type: 'USER_INPUT',
+          step_index: 2,
+          created_at: '2026-12-08T10:00:10Z',
+          content: 'Now inspect src/a.ts',
+        }),
+        // Line 3: mid-file PLANNER_RESPONSE with tool_calls (GENERIC not yet read on pause) - MUST NOT estimate via file mtimeMs!
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          step_index: 3,
+          created_at: '2026-12-08T10:00:12Z',
+          model: 'gemini-3-pro',
+          input_tokens: 800,
+          output_tokens: 400,
+          tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.ts"' } }],
+        }),
+        // Line 4: tool GENERIC completes line 3 -> 400 tokens / 8s = 50 tok/s, totalApiDurationMs += 8000
+        JSON.stringify({
+          type: 'GENERIC',
+          step_index: 4,
+          created_at: '2026-12-08T10:00:20Z',
+          status: 'DONE',
+          content: 'Showing lines 1-5 of 5',
+        }),
+        // Line 5: final plain-text PLANNER_RESPONSE -> settled via file mtimeMs (10:00:25 - 10:00:22 = 3s -> 100 tok/s, totalApiDurationMs += 3000)
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          step_index: 5,
+          created_at: '2026-12-08T10:00:22Z',
+          model: 'gemini-3-pro',
+          input_tokens: 900,
+          output_tokens: 300,
+          content: 'All done.',
+        }),
+      ];
+      fs.writeFileSync(txPath, `${lines.join('\n')}\n`);
+      const fileMtime = new Date('2026-12-08T10:00:25.000Z');
+      fs.utimesSync(txPath, fileMtime, fileMtime);
+      const totalSize = fs.statSync(txPath).size;
+
+      // Baseline full parse without time budget interruption
+      const expected = await parseTranscript(txPath, refDataDir, undefined, { timeBudgetMs: Infinity });
+      assert.equal(expected.steps, 5);
+      assert.equal(expected.totalApiDurationMs, 11_000);
+      assert.equal(expected.transcriptOutputSpeed, 100);
+      assert.equal(expected.sessionTokens?.outputTokens, 900);
+
+      // Step-by-step budgeted parse: clock jumps by 2000ms after first line each pass (budget 1500ms) -> 1 line per call
+      const cursorKey = createHash('sha256').update(path.resolve(txPath)).digest('hex');
+      const cursorFile = path.join(budgetDataDir, 'transcript-cursors', `${cursorKey}.json`);
+      const makeOneLineClock = () => {
+        let calls = 0;
+        return () => (calls++ === 0 ? 0 : 2_000);
+      };
+
+      // Pass 1: stops right after Line 1 (plain-text PLANNER_RESPONSE)
+      const pass1 = await parseTranscript(txPath, budgetDataDir, undefined, { timeBudgetMs: 1_500, now: makeOneLineClock() });
+      assert.equal(pass1.steps, 1);
+      assert.equal(pass1.transcriptOutputSpeed, undefined, 'truncated mid-file plain PLANNER_RESPONSE must not settle via mtimeMs');
+      assert.equal(pass1.totalApiDurationMs, 0, 'truncated mid-file plain PLANNER_RESPONSE must not add mtimeMs duration');
+      const cursor1 = JSON.parse(fs.readFileSync(cursorFile, 'utf8'));
+      assert.ok(cursor1.offset > 0 && cursor1.offset < totalSize, 'must persist intermediate cursor offset');
+
+      // Pass 2: stops after Line 2 (USER_INPUT)
+      const pass2 = await parseTranscript(txPath, budgetDataDir, undefined, { timeBudgetMs: 1_500, now: makeOneLineClock() });
+      assert.equal(pass2.steps, 2);
+      assert.equal(pass2.transcriptOutputSpeed, undefined);
+      assert.equal(pass2.totalApiDurationMs, 0);
+
+      // Pass 3: stops right after Line 3 (tool_calls PLANNER_RESPONSE before its GENERIC)
+      const pass3 = await parseTranscript(txPath, budgetDataDir, undefined, { timeBudgetMs: 1_500, now: makeOneLineClock() });
+      assert.equal(pass3.steps, 3);
+      assert.equal(pass3.transcriptOutputSpeed, undefined, 'truncated mid-file tool PLANNER_RESPONSE must not estimate via mtimeMs');
+      assert.equal(pass3.totalApiDurationMs, 0);
+
+      // Pass 4: reads Line 4 (GENERIC) -> settles Line 3 forward (50 tok/s, 8000ms)
+      const pass4 = await parseTranscript(txPath, budgetDataDir, undefined, { timeBudgetMs: 1_500, now: makeOneLineClock() });
+      assert.equal(pass4.steps, 4);
+      assert.equal(pass4.transcriptOutputSpeed, 50);
+      assert.equal(pass4.totalApiDurationMs, 8_000);
+
+      // Pass 5: reads final Line 5 (EOF) -> settles tail plain-text PLANNER_RESPONSE via mtimeMs and matches full scan identically
+      const pass5 = await parseTranscript(txPath, budgetDataDir, undefined, { timeBudgetMs: 1_500, now: makeOneLineClock() });
+      const cursorFinal = JSON.parse(fs.readFileSync(cursorFile, 'utf8'));
+      assert.equal(cursorFinal.offset, totalSize);
+      assert.deepEqual(pass5, expected);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('cost, daily-cost (calendar weeklyCostPeriod), speed, usage-pace, external-usage', () => {
@@ -1159,6 +1269,121 @@ describe('cost, daily-cost (calendar weeklyCostPeriod), speed, usage-pace, exter
       const parsedExt = getUsageFromExternalSnapshot(JSON.stringify(snap), cfg, now + 1000);
       assert.equal(parsedExt?.fiveHour, 30);
       assert.equal(getUsageFromExternalSnapshot(JSON.stringify(snap), cfg, now + 120_000), null);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('prunes speed-cache to 32 newest session files, sweeps stale .tmp files while preserving active .tmp, and cleans own .tmp on failure', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'speed-prune-'));
+    try {
+      const dataDir = path.join(tmp, 'data');
+      const cacheDir = path.join(dataDir, 'speed-cache');
+      fs.mkdirSync(cacheDir, { recursive: true });
+
+      const nowMs = Date.now();
+      const staleTmp = path.join(cacheDir, 'stale.json.12345.1000.tmp');
+      const activeTmp = path.join(cacheDir, 'active.json.12345.2000.tmp');
+      fs.writeFileSync(staleTmp, '{}');
+      fs.writeFileSync(activeTmp, '{}');
+      const staleDate = new Date(nowMs - 120_000);
+      const activeDate = new Date(nowMs - 5_000);
+      fs.utimesSync(staleTmp, staleDate, staleDate);
+      fs.utimesSync(activeTmp, activeDate, activeDate);
+
+      // Write 36 distinct sessions with monotonically increasing mtimes
+      const sessionFiles = [];
+      const baseTime = nowMs - 60_000;
+      for (let i = 0; i < 36; i++) {
+        const txPath = path.join(tmp, `session-${String(i).padStart(2, '0')}.jsonl`);
+        const key = createHash('sha256').update(path.resolve(txPath)).digest('hex');
+        const cacheFile = path.join(cacheDir, `${key}.json`);
+        sessionFiles.push(cacheFile);
+
+        getOutputSpeed({
+          transcript_path: txPath,
+          cost: { total_api_duration_ms: 1000 + i },
+          context_window: { current_usage: { input_tokens: 10, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } },
+        }, dataDir);
+
+        const ts = new Date(baseTime + i * 1_000);
+        fs.utimesSync(cacheFile, ts, ts);
+      }
+
+      const remainingJson = fs.readdirSync(cacheDir).filter((f) => f.endsWith('.json'));
+      assert.equal(remainingJson.length, 32, `expected 32 speed-cache json files, got ${remainingJson.length}`);
+      // Oldest 4 evicted, newest 32 kept
+      for (let i = 0; i < 4; i++) {
+        assert.equal(fs.existsSync(sessionFiles[i]), false, `expected oldest session ${i} to be pruned`);
+      }
+      for (let i = 4; i < 36; i++) {
+        assert.equal(fs.existsSync(sessionFiles[i]), true, `expected recent session ${i} to be retained`);
+      }
+      // Stale .tmp removed, active .tmp preserved
+      assert.equal(fs.existsSync(staleTmp), false, 'stale .tmp (>60s) must be swept');
+      assert.equal(fs.existsSync(activeTmp), true, 'active .tmp (<60s) must be preserved');
+
+      // Write failure cleans up its own .tmp without throwing
+      const failTx = path.join(tmp, 'fail-session.jsonl');
+      const failKey = createHash('sha256').update(path.resolve(failTx)).digest('hex');
+      const failTargetAsDir = path.join(cacheDir, `${failKey}.json`);
+      fs.mkdirSync(failTargetAsDir, { recursive: true });
+      getOutputSpeed({
+        transcript_path: failTx,
+        cost: { total_api_duration_ms: 2000 },
+        context_window: { current_usage: { input_tokens: 10, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } },
+      }, dataDir);
+      const leakedTmps = fs.readdirSync(cacheDir).filter((f) => f.startsWith(`${failKey}.json`) && f.endsWith('.tmp'));
+      assert.deepEqual(leakedTmps, [], 'failed writeState must clean up its own .tmp file');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('pruneSpeedCache preserves newly written keepFile under clock rollback and ignores .json subdirectories', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'speed-rollback-'));
+    try {
+      const dataDir = path.join(tmp, 'data');
+      const cacheDir = path.join(dataDir, 'speed-cache');
+      fs.mkdirSync(cacheDir, { recursive: true });
+
+      const nowMs = Date.now();
+      // Pre-seed 33 older cache files whose mtimes are in the future (simulates NTP clock rollback)
+      const futureFiles = [];
+      for (let i = 0; i < 33; i++) {
+        const f = path.join(cacheDir, `future-${String(i).padStart(2, '0')}.json`);
+        fs.writeFileSync(f, JSON.stringify({ apiDurationMs: 1000, usageKey: '1:1:0:0', speed: null }));
+        const futureTs = new Date(nowMs + 10_000 + i * 1_000);
+        fs.utimesSync(f, futureTs, futureTs);
+        futureFiles.push(f);
+      }
+
+      // Also place a subdirectory ending with .json that must be ignored rather than stat-counted or removed
+      const jsonSubdir = path.join(cacheDir, 'unrelated-dir.json');
+      fs.mkdirSync(jsonSubdir, { recursive: true });
+
+      const currentTx = path.join(tmp, 'current-session.jsonl');
+      const currentKey = createHash('sha256').update(path.resolve(currentTx)).digest('hex');
+      const currentCacheFile = path.join(cacheDir, `${currentKey}.json`);
+
+      getOutputSpeed({
+        transcript_path: currentTx,
+        cost: { total_api_duration_ms: 1500 },
+        context_window: { current_usage: { input_tokens: 10, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } },
+      }, dataDir);
+
+      // Newly written file has mtime ~= nowMs (< all 33 future files), yet MUST be preserved via keepFile
+      assert.equal(fs.existsSync(currentCacheFile), true, 'newly written session file must be exempt from pruning under clock rollback');
+      assert.equal(fs.existsSync(jsonSubdir) && fs.statSync(jsonSubdir).isDirectory(), true, '.json subdirectory must be ignored');
+
+      const remainingRegularFiles = fs.readdirSync(cacheDir)
+        .map((name) => path.join(cacheDir, name))
+        .filter((full) => full.endsWith('.json') && fs.statSync(full).isFile());
+      assert.equal(remainingRegularFiles.length, 32, `expected 32 regular .json files, got ${remainingRegularFiles.length}`);
+      // Two oldest future files (index 0, 1) evicted; indices 2..32 (31 files) + currentCacheFile (1 file) = 32
+      assert.equal(fs.existsSync(futureFiles[0]), false, 'oldest non-keep file 0 must be evicted');
+      assert.equal(fs.existsSync(futureFiles[1]), false, 'second oldest non-keep file 1 must be evicted');
+      assert.equal(fs.existsSync(futureFiles[2]), true, 'third oldest file 2 must be retained');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

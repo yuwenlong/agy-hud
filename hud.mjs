@@ -14,6 +14,32 @@ const LOGIC = path.join(ROOT, 'src', 'main.ts');
 const FENCE = pathToFileURL(path.join(ROOT, 'fence.mjs')).href;
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const WALL_MS = 10_000;
+export const STATUSLINE_WALL_MS = 4_000;
+const MIN_STATUSLINE_WALL_MS = 500;
+
+export function resolveStatuslineWallMs(env = process.env) {
+  const raw = env?.AGY_HUD_STATUSLINE_TIMEOUT_MS;
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) {
+    return Math.min(WALL_MS, Math.max(MIN_STATUSLINE_WALL_MS, raw));
+  }
+  if (typeof raw === 'string' && /^\s*\d+\s*$/.test(raw)) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return Math.min(WALL_MS, Math.max(MIN_STATUSLINE_WALL_MS, parsed));
+    }
+  }
+  return STATUSLINE_WALL_MS;
+}
+
+function awaitWithTimeout(promise, timeoutMs, fallback = null) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 const upgradeLine = (runtime) => `agy-hud needs Node 22.18+ (this is ${runtime}). Type /hud to fix it.`;
 
@@ -114,22 +140,27 @@ function print(lines, stdin = null, fallbackRepo = null) {
 
 const NO_DATA_TIMEOUT_MS = 250;
 const IDLE_TIMEOUT_MS = 250;
+const MAX_STDIN_WAIT_MS = 1_000;
 const MAX_STDIN_BYTES = 256 * 1024;
 
-export function readStdin(stream = process.stdin) {
-  if (stream.isTTY) return Promise.resolve(null);
+export function readStdin(stream = process.stdin, options = {}) {
+  if (!stream || stream.isTTY) return Promise.resolve(null);
+  const noDataTimeoutMs = Number.isFinite(options?.noDataTimeoutMs) && options.noDataTimeoutMs > 0
+    ? options.noDataTimeoutMs
+    : NO_DATA_TIMEOUT_MS;
+  const idleTimeoutMs = Number.isFinite(options?.idleTimeoutMs) && options.idleTimeoutMs > 0
+    ? options.idleTimeoutMs
+    : IDLE_TIMEOUT_MS;
+  const maxWaitMs = Number.isFinite(options?.maxWaitMs) && options.maxWaitMs > 0
+    ? options.maxWaitMs
+    : MAX_STDIN_WAIT_MS;
   return new Promise((resolve) => {
     let raw = '';
+    let bytes = 0;
     let done = false;
     let idleTimer;
-    const finish = (value) => {
-      if (done) return;
-      done = true;
-      clearTimeout(noDataTimer);
-      clearTimeout(idleTimer);
-      stream.pause();
-      resolve(value);
-    };
+    let noDataTimer;
+    let totalTimer;
     const parse = () => {
       try {
         const value = JSON.parse(raw);
@@ -138,20 +169,38 @@ export function readStdin(stream = process.stdin) {
         return null;
       }
     };
-    const noDataTimer = setTimeout(() => {
-      if (!raw) finish(null);
-    }, NO_DATA_TIMEOUT_MS);
-    stream.setEncoding('utf8');
-    stream.on('data', (chunk) => {
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(noDataTimer);
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+      stream.removeListener?.('data', onData);
+      stream.removeListener?.('end', onEnd);
+      stream.removeListener?.('error', onError);
+      stream.pause?.();
+      stream.unref?.();
+      resolve(value);
+    };
+    const onData = (chunk) => {
       raw += chunk;
-      if (raw.length > MAX_STDIN_BYTES) return finish(null);
+      bytes += Buffer.byteLength(chunk, 'utf8');
+      if (bytes > MAX_STDIN_BYTES) return finish(null);
       const parsed = parse();
       if (parsed) return finish(parsed);
       clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => finish(parse()), IDLE_TIMEOUT_MS);
-    });
-    stream.on('end', () => finish(parse()));
-    stream.on('error', () => finish(null));
+      idleTimer = setTimeout(() => finish(parse()), idleTimeoutMs);
+    };
+    const onEnd = () => finish(parse());
+    const onError = () => finish(null);
+    noDataTimer = setTimeout(() => {
+      if (!raw) finish(null);
+    }, noDataTimeoutMs);
+    totalTimer = setTimeout(() => finish(parse()), maxWaitMs);
+    stream.setEncoding?.('utf8');
+    stream.on('data', onData);
+    if (!done) stream.on('end', onEnd);
+    if (!done) stream.on('error', onError);
   });
 }
 
@@ -210,8 +259,17 @@ function prepareCageContext({ stdin = null, command = null, env = process.env, p
   return { paths, dataDir, named, stripped, grants };
 }
 
-export async function runCage({ stdin = null, now = Date.now(), probes = async () => ({}), env = process.env, entry = LOGIC, audit = false, command }) {
+export async function runCage({ stdin = null, now = Date.now(), probes = async () => ({}), env = process.env, entry = LOGIC, audit = false, command, wallMs = WALL_MS }) {
+  const startedAt = performance.now();
+  if (typeof wallMs === 'number' && Number.isFinite(wallMs) && wallMs <= 0) {
+    throw new Error('timed out');
+  }
+  const timeoutMs = Number.isFinite(wallMs) && wallMs > 0 ? wallMs : WALL_MS;
   const { dataDir, named, stripped, grants } = prepareCageContext({ stdin, command, env });
+  const remainingWallMs = Math.max(0, Math.ceil(timeoutMs - (performance.now() - startedAt)));
+  if (remainingWallMs <= 0) {
+    throw new Error('timed out');
+  }
 
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, cageArgs({ grants, dataDir, entry, audit }), {
@@ -229,20 +287,35 @@ export async function runCage({ stdin = null, now = Date.now(), probes = async (
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.stdin.end();
+      try { child.stdin?.end(); } catch {}
       if (error) {
-        child.kill('SIGKILL');
+        try { child.kill('SIGKILL'); } catch {}
+        try { child.stdin?.destroy(); } catch {}
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        try { child.unref?.(); } catch {}
         reject(error);
       } else {
+        if (!audit) {
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          try { child.stdin?.unref?.(); } catch {}
+          try { child.unref?.(); } catch {}
+        }
         resolve(value);
       }
     };
-    const timer = setTimeout(() => settle(new Error('timed out')), WALL_MS);
+    const timer = setTimeout(() => settle(new Error('timed out')), remainingWallMs);
     const send = (message) => {
-      if (!settled) child.stdin.write(`${JSON.stringify(message)}\n`);
+      if (!settled && !child.stdin.destroyed && child.stdin.writable) {
+        try { child.stdin.write(`${JSON.stringify(message)}\n`); } catch {}
+      }
     };
     let buffered = '';
     let bytes = 0;
+    child.stdout.on('error', () => {});
+    child.stderr.on('error', () => {});
+    child.stdin.on('error', () => {});
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       bytes += Buffer.byteLength(chunk);
@@ -270,7 +343,6 @@ export async function runCage({ stdin = null, now = Date.now(), probes = async (
       if (audit) stderr = (stderr + chunk).slice(-MAX_OUTPUT_BYTES);
       if (env.DEBUG) process.stderr.write(chunk);
     });
-    child.stdin.on('error', () => {});
     child.on('error', (error) => settle(error));
     child.on('close', (code) => {
       if (!output) return settle(new Error(`logic exited with code ${code}`));
@@ -809,10 +881,14 @@ async function runCommand(name, args, { paths, env }) {
     }
     const stdin = facts.heartbeat?.stdin ?? null;
     const probes = collector.createProbes({ cwd: stdin?.workspace?.current_dir ?? stdin?.cwd, argv: [], env, paths, usage: collector.usagePaths(paths, env) });
-    const output = await runCage({ stdin, env, probes, command: { name, args, facts } });
-    if ((name === 'set' || name === 'preset') && output.config) collector.writeConfig(paths, output.config);
-    if (output.failed) process.exitCode = 1;
-    print(FACTS.includes(name) ? asJson(output.lines) : output.lines, stdin);
+    try {
+      const output = await runCage({ stdin, env, probes, command: { name, args, facts } });
+      if ((name === 'set' || name === 'preset') && output.config) collector.writeConfig(paths, output.config);
+      if (output.failed) process.exitCode = 1;
+      print(FACTS.includes(name) ? asJson(output.lines) : output.lines, stdin);
+    } finally {
+      try { probes?.dispose?.(); } catch {}
+    }
   } catch (error) {
     process.exitCode = 1;
     print([`agy-hud ${name}: ${error instanceof Error ? error.message : 'Unknown error'}`]);
@@ -849,25 +925,45 @@ export async function main({ argv = process.argv, env = process.env } = {}) {
   }
 
   const now = Date.now();
+  const totalBudgetMs = resolveStatuslineWallMs(env);
+  const deadlineMono = performance.now() + totalBudgetMs;
+  const maxStdinWaitMs = Math.min(MAX_STDIN_WAIT_MS, Math.max(100, Math.floor(totalBudgetMs * 0.4)));
   let stdin = null;
+  let probes = null;
   try {
-    stdin = await readStdin();
+    stdin = await readStdin(process.stdin, {
+      noDataTimeoutMs: Math.min(NO_DATA_TIMEOUT_MS, maxStdinWaitMs),
+      idleTimeoutMs: Math.min(IDLE_TIMEOUT_MS, maxStdinWaitMs),
+      maxWaitMs: maxStdinWaitMs,
+    });
     const effectiveStdin = stdin ?? (env.AGY_HUD_BASELINE_ON_EMPTY === '1' ? { cwd: process.cwd() } : null);
     const setting = collector.userSettings(paths);
     const usage = collector.usagePaths(paths, env, setting);
     const cwd = effectiveStdin?.workspace?.current_dir ?? effectiveStdin?.cwd ?? null;
-    const probes = collector.createProbes({
+    probes = collector.createProbes({
       cwd,
       argv,
       env,
       paths,
       usage,
-      early: collector.probesToStart(setting),
+      early: collector.probesToStart(setting, cwd),
     });
-    const repoPromise = cwd && !effectiveStdin?.workspace?.repo ? probes(['git.repo']).then((r) => r['git.repo']).catch(() => null) : Promise.resolve(null);
-    const output = await runCage({ stdin: effectiveStdin, now, probes, env });
+    const repoPromise = cwd && !effectiveStdin?.workspace?.repo ? probes(['git.repo']).then((r) => r['git.repo'] ?? null).catch(() => null) : Promise.resolve(null);
+    const output = await runCage({
+      stdin: effectiveStdin,
+      now,
+      probes,
+      env,
+      wallMs: Math.max(0, Math.ceil(deadlineMono - performance.now())),
+    });
     if (output.snapshot) collector.writeUsageSnapshot(usage.write, output.snapshot);
-    const fallbackRepo = await repoPromise;
+    let fallbackRepo = null;
+    if (cwd && !effectiveStdin?.workspace?.repo) {
+      const repoGraceMs = Math.min(200, Math.max(0, Math.ceil(deadlineMono - performance.now())));
+      fallbackRepo = repoGraceMs === 0
+        ? await Promise.race([repoPromise, Promise.resolve(null)])
+        : await awaitWithTimeout(repoPromise, repoGraceMs, null);
+    }
     const filter = terminalFilter(effectiveStdin, fallbackRepo);
     const filteredLines = output.lines.map((line) => filter(line));
     printFiltered(filteredLines);
@@ -894,6 +990,8 @@ export async function main({ argv = process.argv, env = process.env } = {}) {
       fs.mkdirSync(path.dirname(errorLogPath), { recursive: true });
       fs.writeFileSync(errorLogPath, error?.stack || String(error), { mode: 0o600 });
     } catch {}
+  } finally {
+    try { probes?.dispose?.(); } catch {}
   }
 }
 

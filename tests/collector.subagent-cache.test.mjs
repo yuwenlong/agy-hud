@@ -383,15 +383,301 @@ describe('collector / subagent map cache, stripLogic tmp guard & version sync', 
     }
   });
 
-  test('manifest versions are synchronized at 0.4.17', () => {
+  test('discoverAgySubagentTranscripts stores multi-session v2 map without clobbering, selectively prunes truncated sessions, caps at 16, and reads legacy v1', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-multi-session-cache-'));
+    try {
+      const configDir = path.join(tmp, 'config');
+      const dataDir = path.join(tmp, 'data');
+      const mapFile = path.join(dataDir, 'agy-subagent-map.json');
+
+      const transcriptA = path.join(tmp, 'session-a.jsonl');
+      const transcriptB = path.join(tmp, 'session-b.jsonl');
+      const idA = 'subagent-session-a-1111';
+      const idB = 'subagent-session-b-2222';
+      const subA = createSubagentFile(configDir, idA);
+      const subB = createSubagentFile(configDir, idB);
+
+      const lineA = `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idA}` })}\n`;
+      const lineB = `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idB}` })}\n`;
+      fs.writeFileSync(transcriptA, lineA);
+      fs.writeFileSync(transcriptB, lineB);
+
+      // 1. Alternating calls on transcriptA and transcriptB must both be cached without clobbering
+      assert.deepEqual(discoverAgySubagentTranscripts(configDir, transcriptA, dataDir), { [idA]: subA });
+      assert.deepEqual(discoverAgySubagentTranscripts(configDir, transcriptB, dataDir), { [idB]: subB });
+
+      const v2Cache = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+      assert.equal(v2Cache.version, 2);
+      const realA = fs.realpathSync(transcriptA);
+      const realB = fs.realpathSync(transcriptB);
+      assert.ok(v2Cache.entries[realA]);
+      assert.ok(v2Cache.entries[realB]);
+
+      // Overwrite both files in-place (preserving ino & size) to prove both hit cache without re-reading disk
+      for (const file of [transcriptA, transcriptB]) {
+        const size = fs.statSync(file).size;
+        const fd = fs.openSync(file, 'r+');
+        try {
+          fs.writeSync(fd, Buffer.alloc(size, ' '), 0, size, 0);
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+
+      assert.deepEqual(
+        discoverAgySubagentTranscripts(configDir, transcriptA, dataDir),
+        { [idA]: subA },
+        'session A must hit v2 cache after session B was scanned',
+      );
+      assert.deepEqual(
+        discoverAgySubagentTranscripts(configDir, transcriptB, dataDir),
+        { [idB]: subB },
+        'session B must hit v2 cache after session A was scanned',
+      );
+
+      // 2. Truncating session A to 0 bytes removes only A, keeping B intact in agy-subagent-map.json
+      fs.truncateSync(transcriptA, 0);
+      assert.deepEqual(discoverAgySubagentTranscripts(configDir, transcriptA, dataDir), {});
+      assert.equal(fs.existsSync(mapFile), true, 'map file must remain while session B is still cached');
+      const afterTruncA = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+      assert.equal(afterTruncA.entries[realA], undefined);
+      assert.ok(afterTruncA.entries[realB]);
+      assert.deepEqual(
+        discoverAgySubagentTranscripts(configDir, transcriptB, dataDir),
+        { [idB]: subB },
+        'session B must still hit cache after session A was truncated',
+      );
+
+      // Truncating remaining session B to 0 bytes leaves entries empty -> removes agy-subagent-map.json
+      fs.truncateSync(transcriptB, 0);
+      assert.deepEqual(discoverAgySubagentTranscripts(configDir, transcriptB, dataDir), {});
+      assert.equal(fs.existsSync(mapFile), false, 'map file must be removed when last session is truncated');
+
+      // 3. Smoothly reads legacy v1 single-slot cache format and preserves it when upgraded to v2
+      const legacyTx = path.join(tmp, 'legacy-session.jsonl');
+      const idLegacy = 'subagent-legacy-3333';
+      const subLegacy = createSubagentFile(configDir, idLegacy);
+      const legacyContent = `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idLegacy}` })}\n`;
+      fs.writeFileSync(legacyTx, legacyContent);
+      const realLegacy = fs.realpathSync(legacyTx);
+      const stLegacy = fs.statSync(realLegacy);
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(
+        mapFile,
+        JSON.stringify({
+          realpath: realLegacy,
+          ino: stLegacy.ino,
+          size: stLegacy.size,
+          ids: [idLegacy],
+          todoFiles: [],
+        }),
+      );
+      // Wipe file bytes in-place to prove legacy v1 cache entry was actually read and matched
+      const fdLegacy = fs.openSync(legacyTx, 'r+');
+      try {
+        fs.writeSync(fdLegacy, Buffer.alloc(stLegacy.size, ' '), 0, stLegacy.size, 0);
+      } finally {
+        fs.closeSync(fdLegacy);
+      }
+      assert.deepEqual(
+        discoverAgySubagentTranscripts(configDir, legacyTx, dataDir),
+        { [idLegacy]: subLegacy },
+        'must read legacy v1 single-slot agy-subagent-map.json seamlessly',
+      );
+      // Writing a new session upgrades v1 -> v2 while preserving legacyTx entry intact
+      const upgradedTx = path.join(tmp, 'upgraded-session.jsonl');
+      const idUpgraded = 'subagent-upgraded-4444';
+      const subUpgraded = createSubagentFile(configDir, idUpgraded);
+      fs.writeFileSync(upgradedTx, `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idUpgraded}` })}\n`);
+      assert.deepEqual(discoverAgySubagentTranscripts(configDir, upgradedTx, dataDir), { [idUpgraded]: subUpgraded });
+      const upgradedMap = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+      assert.equal(upgradedMap.version, 2);
+      assert.ok(upgradedMap.entries[realLegacy], 'legacy v1 entry must be preserved after upgrading to v2');
+      assert.ok(upgradedMap.entries[fs.realpathSync(upgradedTx)], 'new session must be stored in upgraded v2 map');
+      assert.deepEqual(
+        discoverAgySubagentTranscripts(configDir, legacyTx, dataDir),
+        { [idLegacy]: subLegacy },
+        'legacy session must still hit cache after v2 upgrade',
+      );
+
+      // 4. Sweeps stale (>60s) agy-subagent-map.json.*.tmp while keeping active (<60s) .tmp files
+      const staleTmp = path.join(dataDir, 'agy-subagent-map.json.9999.stale.tmp');
+      const recentTmp = path.join(dataDir, 'agy-subagent-map.json.8888.active.tmp');
+      const nowMs = Date.now();
+      fs.writeFileSync(staleTmp, '{}');
+      fs.writeFileSync(recentTmp, '{}');
+      fs.utimesSync(staleTmp, new Date(nowMs - 120_000), new Date(nowMs - 120_000));
+      fs.utimesSync(recentTmp, new Date(nowMs - 5_000), new Date(nowMs - 5_000));
+      fs.appendFileSync(upgradedTx, `${JSON.stringify({ type: 'GENERIC', content: 'tick' })}\n`);
+      discoverAgySubagentTranscripts(configDir, upgradedTx, dataDir);
+      assert.equal(fs.existsSync(staleTmp), false, 'stale (>60s) agy-subagent-map.json.*.tmp must be cleaned');
+      assert.equal(fs.existsSync(recentTmp), true, 'active (<60s) agy-subagent-map.json.*.tmp must be preserved');
+
+      // 5. Merge-before-write prevents long-window RMW clobbering of concurrent sessions and avoids size regression
+      const rmwDataDir = path.join(tmp, 'data-rmw');
+      const rmwMapFile = path.join(rmwDataDir, 'agy-subagent-map.json');
+      const txSlow = path.join(tmp, 'rmw-slow.jsonl');
+      const txPeer = path.join(tmp, 'rmw-peer.jsonl');
+      const idSlow = 'subagent-rmw-slow-5555';
+      const idPeer = 'subagent-rmw-peer-6666';
+      const subSlow = createSubagentFile(configDir, idSlow);
+      const subPeer = createSubagentFile(configDir, idPeer);
+      fs.writeFileSync(txSlow, `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idSlow}` })}\n`);
+      fs.writeFileSync(txPeer, `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idPeer}` })}\n`);
+      const realSlow = fs.realpathSync(txSlow);
+      const realPeer = fs.realpathSync(txPeer);
+      const stSlow = fs.statSync(realSlow);
+
+      const origReadSync = fs.readSync;
+      let injectedPeer = false;
+      fs.readSync = function patchedReadSync(...args) {
+        const bytesRead = origReadSync.apply(this, args);
+        if (!injectedPeer) {
+          injectedPeer = true;
+          // Simulate another process updating agy-subagent-map.json with txPeer AND a newer larger size for txSlow mid-scan
+          const peerData = {
+            version: 2,
+            entries: {
+              [realPeer]: {
+                ino: fs.statSync(realPeer).ino,
+                size: fs.statSync(realPeer).size,
+                ids: [idPeer],
+                todoFiles: [],
+                updatedAt: Date.now() + 100,
+              },
+            },
+          };
+          fs.mkdirSync(rmwDataDir, { recursive: true });
+          fs.writeFileSync(rmwMapFile, JSON.stringify(peerData));
+        }
+        return bytesRead;
+      };
+      try {
+        assert.deepEqual(discoverAgySubagentTranscripts(configDir, txSlow, rmwDataDir), { [idSlow]: subSlow });
+      } finally {
+        fs.readSync = origReadSync;
+      }
+      const afterRmwPeer = JSON.parse(fs.readFileSync(rmwMapFile, 'utf8'));
+      assert.ok(afterRmwPeer.entries[realSlow], 'slow session entry must be written');
+      assert.ok(afterRmwPeer.entries[realPeer], 'concurrent peer session entry must not be clobbered by RMW');
+      assert.deepEqual(discoverAgySubagentTranscripts(configDir, txPeer, rmwDataDir), { [idPeer]: subPeer });
+
+      // Same-inode size regression protection: if disk already holds larger size for same inode, stale scan must not overwrite it
+      const txRegress = path.join(tmp, 'rmw-regress.jsonl');
+      const idReg1 = 'subagent-reg-one-7777';
+      const idReg2 = 'subagent-reg-two-8888';
+      createSubagentFile(configDir, idReg1);
+      createSubagentFile(configDir, idReg2);
+      fs.writeFileSync(txRegress, `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idReg1}` })}\n`);
+      const realReg = fs.realpathSync(txRegress);
+      const stRegSmall = fs.statSync(realReg);
+
+      let injectedNewerSameIno = false;
+      fs.readSync = function patchedReadSyncRegress(...args) {
+        const bytesRead = origReadSync.apply(this, args);
+        if (!injectedNewerSameIno) {
+          injectedNewerSameIno = true;
+          const disk = JSON.parse(fs.readFileSync(rmwMapFile, 'utf8'));
+          disk.entries[realReg] = {
+            ino: stRegSmall.ino,
+            size: stRegSmall.size + 500,
+            ids: [idReg1, idReg2],
+            todoFiles: [],
+            updatedAt: Date.now() + 500,
+          };
+          fs.writeFileSync(rmwMapFile, JSON.stringify(disk));
+        }
+        return bytesRead;
+      };
+      try {
+        discoverAgySubagentTranscripts(configDir, txRegress, rmwDataDir);
+      } finally {
+        fs.readSync = origReadSync;
+      }
+      const afterRegress = JSON.parse(fs.readFileSync(rmwMapFile, 'utf8'));
+      assert.equal(
+        afterRegress.entries[realReg].size,
+        stRegSmall.size + 500,
+        'stale smaller scan for same inode must not regress newer larger cached size on disk',
+      );
+      assert.deepEqual(afterRegress.entries[realReg].ids, [idReg1, idReg2]);
+      assert.ok(stSlow.size > 0);
+
+      // 5b. Same-inode in-place truncate-and-shrink to non-zero bytes MUST update cache (not blocked by regression guard)
+      const txShrink = path.join(tmp, 'shrink-same-ino.jsonl');
+      const idOld = 'subagent-shrink-old-1111';
+      const idNew = 'subagent-shrink-new-2222';
+      const subOld = createSubagentFile(configDir, idOld);
+      const subNew = createSubagentFile(configDir, idNew);
+      const oldPayload = `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idOld} ${'a'.repeat(4000)}` })}\n`;
+      fs.writeFileSync(txShrink, oldPayload);
+      const realShrink = fs.realpathSync(txShrink);
+      const origIno = fs.statSync(realShrink).ino;
+      const origBigSize = fs.statSync(realShrink).size;
+      assert.deepEqual(discoverAgySubagentTranscripts(configDir, txShrink, rmwDataDir), { [idOld]: subOld });
+
+      // Truncate in-place (preserving inode) and write a much smaller non-zero payload containing idNew
+      const newSmallPayload = `${JSON.stringify({ type: 'GENERIC', content: `conversation://${idNew}` })}\n`;
+      const shrinkFd = fs.openSync(txShrink, 'r+');
+      try {
+        fs.ftruncateSync(shrinkFd, 0);
+        fs.writeSync(shrinkFd, newSmallPayload, 0, 'utf8');
+      } finally {
+        fs.closeSync(shrinkFd);
+      }
+      assert.equal(fs.statSync(realShrink).ino, origIno, 'must preserve inode on in-place truncate');
+      assert.ok(fs.statSync(realShrink).size > 0 && fs.statSync(realShrink).size < origBigSize);
+
+      assert.deepEqual(discoverAgySubagentTranscripts(configDir, txShrink, rmwDataDir), { [idNew]: subNew });
+      const afterShrinkCache = JSON.parse(fs.readFileSync(rmwMapFile, 'utf8'));
+      assert.equal(
+        afterShrinkCache.entries[realShrink].size,
+        fs.statSync(realShrink).size,
+        'in-place truncated smaller file must update cached size',
+      );
+      assert.deepEqual(afterShrinkCache.entries[realShrink].ids, [idNew]);
+
+      // Grow back to exact original big size on same inode -> must return idNew, never stale idOld
+      const padNeeded = origBigSize - fs.statSync(realShrink).size;
+      fs.appendFileSync(txShrink, `${' '.repeat(Math.max(0, padNeeded - 1))}\n`);
+      assert.equal(fs.statSync(realShrink).size, origBigSize);
+      assert.deepEqual(
+        discoverAgySubagentTranscripts(configDir, txShrink, rmwDataDir),
+        { [idNew]: subNew },
+        'regrowing back to prior size on same inode must not hit stale old cache entry',
+      );
+
+      // 6. Retains at most 16 most recently updated session entries
+      const capDataDir = path.join(tmp, 'data-cap');
+      const capMapFile = path.join(capDataDir, 'agy-subagent-map.json');
+      const txPaths = [];
+      for (let i = 0; i < 20; i++) {
+        const subId = `subagent-cap-${String(i).padStart(2, '0')}99`;
+        createSubagentFile(configDir, subId);
+        const tx = path.join(tmp, `cap-${String(i).padStart(2, '0')}.jsonl`);
+        fs.writeFileSync(tx, `${JSON.stringify({ type: 'GENERIC', content: `conversation://${subId}` })}\n`);
+        txPaths.push(fs.realpathSync(tx));
+        discoverAgySubagentTranscripts(configDir, tx, capDataDir);
+      }
+      const capped = JSON.parse(fs.readFileSync(capMapFile, 'utf8'));
+      assert.equal(capped.version, 2);
+      assert.equal(Object.keys(capped.entries).length, 16, 'must cap multi-session cache at 16 entries');
+      assert.equal(capped.entries[txPaths[0]], undefined, 'oldest session must be evicted');
+      assert.ok(capped.entries[txPaths[19]], 'newest session must be retained');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('manifest versions are synchronized at 0.4.18', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
     const plugin = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
     const ext = JSON.parse(fs.readFileSync(path.join(ROOT, 'gemini-extension.json'), 'utf8'));
 
-    assert.equal(pkg.version, '0.4.17');
-    assert.equal(lock.version, '0.4.17');
-    assert.equal(lock.packages?.['']?.version, '0.4.17');
+    assert.equal(pkg.version, '0.4.18');
+    assert.equal(lock.version, '0.4.18');
+    assert.equal(lock.packages?.['']?.version, '0.4.18');
     assert.equal(plugin.version, pkg.version);
     assert.equal(ext.version, pkg.version);
   });

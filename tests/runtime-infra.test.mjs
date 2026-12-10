@@ -1,7 +1,9 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -9,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { getAntigravityRoots, resolveAntigravityPath, resolveSafeExecutable } from '../runtime/paths.mjs';
 import { detectUnicodeSupport } from '../runtime/encoding.mjs';
-import { isRemoteVersionNewer } from '../runtime/update-checker.mjs';
+import { fetchRemoteVersion, isRemoteVersionNewer } from '../runtime/update-checker.mjs';
 import { buildCmdShimContents, buildCommand, buildShShimContents, createStatusLineCommand, ensureWindowsShShim, install, LEGACY_SH_SHIM_BODY, writeCmdShim } from '../install.mjs';
 import { bundledDependencyFiles, hasHostDependencies, hostDependencyFiles, stageDependencies } from '../runtime/pty-deps.mjs';
 import { clearStatusLine, removeExtraFiles, removeRuntimeDir, removeWindowsShShims, uninstall } from '../runtime/uninstall.mjs';
@@ -129,6 +131,195 @@ describe('runtime / update-checker & verify-display', () => {
     assert.equal(isRemoteVersionNewer(null, '0.4.0'), false);
   });
 
+  test('fetchRemoteVersion destroys request and rejects on timeout event without hanging, and handles response errors cleanly', { timeout: 3000 }, async () => {
+    // 1. Timeout event destroys request (emitting error as real ClientRequest does) and rejects once
+    let capturedOpts = null;
+    const destroyErrors = [];
+    const req1 = new EventEmitter();
+    req1.destroy = (err) => {
+      destroyErrors.push(err);
+      req1.emit('error', err);
+    };
+    const p1 = fetchRemoteVersion('https://example.test/package.json', {
+      timeoutMs: 42,
+      getImpl: (parsed, opts) => {
+        assert.equal(parsed.href, 'https://example.test/package.json');
+        capturedOpts = opts;
+        return req1;
+      },
+    });
+    assert.deepEqual(capturedOpts, { timeout: 42 });
+    req1.emit('timeout');
+    await assert.rejects(() => p1, /Request timed out/);
+    assert.equal(destroyErrors.length, 1);
+    assert.match(destroyErrors[0]?.message ?? '', /Request timed out/);
+    // Extra error emission after settlement must not crash
+    req1.emit('error', new Error('late socket error'));
+
+    // 2. Timeout event rejects even if destroy does not emit an error event
+    const req2 = new EventEmitter();
+    let destroyed2 = false;
+    req2.destroy = () => { destroyed2 = true; };
+    const p2 = fetchRemoteVersion('https://example.test/package.json', {
+      timeoutMs: 15,
+      getImpl: () => req2,
+    });
+    req2.emit('timeout');
+    await assert.rejects(() => p2, /Request timed out/);
+    assert.equal(destroyed2, true);
+
+    // 3. Response stream error rejects cleanly
+    const req3 = new EventEmitter();
+    req3.destroy = () => {};
+    const p3 = fetchRemoteVersion('https://example.test/package.json', {
+      getImpl: (_parsed, _opts, cb) => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = () => {};
+        queueMicrotask(() => {
+          cb(res);
+          res.emit('error', new Error('stream reset'));
+        });
+        return req3;
+      },
+    });
+    await assert.rejects(() => p3, /stream reset/);
+
+    // 4. Successful 200 JSON response resolves version
+    const req4 = new EventEmitter();
+    req4.destroy = () => {};
+    const version = await fetchRemoteVersion('https://example.test/package.json', {
+      getImpl: (_parsed, _opts, cb) => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = () => {};
+        queueMicrotask(() => {
+          cb(res);
+          res.emit('data', Buffer.from('{"version":"9.8.7"}'));
+          res.emit('end');
+        });
+        return req4;
+      },
+    });
+    assert.equal(version, '9.8.7');
+
+    // 5. Wall-clock timeout aborts slow-drip responses that keep resetting socket idle timeout
+    const req5 = new EventEmitter();
+    let destroyed5 = 0;
+    let dripTimer = null;
+    req5.destroy = () => {
+      destroyed5 += 1;
+      if (dripTimer) {
+        clearInterval(dripTimer);
+        dripTimer = null;
+      }
+    };
+    const p5 = fetchRemoteVersion('https://example.test/package.json', {
+      timeoutMs: 35,
+      getImpl: (_parsed, _opts, cb) => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.complete = false;
+        res.resume = () => {};
+        queueMicrotask(() => {
+          cb(res);
+          dripTimer = setInterval(() => {
+            res.emit('data', Buffer.from(' '));
+          }, 10);
+          dripTimer.unref?.();
+        });
+        return req5;
+      },
+    });
+    try {
+      await assert.rejects(() => p5, /Request timed out/);
+      assert.equal(destroyed5, 1, 'wall-clock timeout must destroy slow-drip request');
+    } finally {
+      if (dripTimer) clearInterval(dripTimer);
+    }
+
+    // 6. Non-200 status destroys request immediately and preserves HTTP status error even if destroy emits premature close
+    const req6 = new EventEmitter();
+    let destroyed6 = 0;
+    let resumed6 = 0;
+    let res6 = null;
+    req6.destroy = () => {
+      destroyed6 += 1;
+      if (res6) res6.emit('close');
+    };
+    const p6 = fetchRemoteVersion('https://example.test/package.json', {
+      getImpl: (_parsed, _opts, cb) => {
+        res6 = new EventEmitter();
+        res6.statusCode = 503;
+        res6.complete = false;
+        res6.resume = () => { resumed6 += 1; };
+        queueMicrotask(() => cb(res6));
+        return req6;
+      },
+    });
+    await assert.rejects(() => p6, /Failed to fetch version: 503/);
+    assert.equal(resumed6, 1);
+    assert.equal(destroyed6, 1);
+
+    // 7. Premature response close (complete: false) rejects instead of hanging
+    const req7 = new EventEmitter();
+    req7.destroy = () => {};
+    const p7 = fetchRemoteVersion('https://example.test/package.json', {
+      getImpl: (_parsed, _opts, cb) => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.complete = false;
+        res.resume = () => {};
+        queueMicrotask(() => {
+          cb(res);
+          res.emit('data', Buffer.from('{"version":'));
+          res.emit('close');
+        });
+        return req7;
+      },
+    });
+    await assert.rejects(() => p7, /Response closed prematurely/);
+
+    // 8. Oversized 200 response (> 256KB) destroys request and rejects
+    const req8 = new EventEmitter();
+    let destroyed8 = 0;
+    req8.destroy = () => { destroyed8 += 1; };
+    const p8 = fetchRemoteVersion('https://example.test/package.json', {
+      getImpl: (_parsed, _opts, cb) => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.complete = false;
+        res.resume = () => {};
+        queueMicrotask(() => {
+          cb(res);
+          res.emit('data', Buffer.alloc(200 * 1024, 0x20));
+          res.emit('data', Buffer.alloc(60 * 1024, 0x20));
+        });
+        return req8;
+      },
+    });
+    await assert.rejects(() => p8, /Response too large/);
+    assert.equal(destroyed8, 1);
+
+    // 9. Invalid URL rejects cleanly
+    await assert.rejects(() => fetchRemoteVersion('not-a-valid-url'), TypeError);
+
+    // 10. Numeric timeoutMs backward-compatible signature enforces real wall-clock timeout against a blackhole TCP socket
+    const sockets = [];
+    const blackhole = net.createServer((socket) => { sockets.push(socket); });
+    await new Promise((resolve) => blackhole.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = blackhole.address();
+      await assert.rejects(
+        () => fetchRemoteVersion(`https://127.0.0.1:${port}/package.json`, 45),
+        /Request timed out/,
+      );
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise((resolve) => blackhole.close(resolve));
+    }
+  });
+
   test('detectHudRender validates v0.4 minimal 2-line and ZH/ASCII HUDs', () => {
     const enHud = '\x1b[36m[Gemini 3 Pro (High)]\x1b[0m │ \x1b[33magy-hud\x1b[0m\n\x1b[32mContext\x1b[0m ███░░░░░░░ 25% │ Usage ██░░░░░░░░ 15%';
     const zhHud = '[Gemini 3 Pro] │ proj\n上下文 ███░░░░░░░ 42% │ 用量 ██░░░░░░░░ 20%';
@@ -245,11 +436,13 @@ describe('runtime / uninstall & windows shims', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uninstall-test-'));
     try {
       const payloadFile = path.join(tmp, 'agy-hud-payload.json');
+      const refreshAttemptFile = path.join(tmp, 'agy-hud-quota-cache.json.refresh-attempt.json');
       const shellManifest = path.join(tmp, '.agy-hud-shell.json');
       const hostTemp = path.join(tmp, 'agy-hud-host-12345');
       const hudDir = path.join(tmp, 'agy-hud');
       const keepFile = path.join(tmp, 'other.json');
       fs.writeFileSync(payloadFile, '{}');
+      fs.writeFileSync(refreshAttemptFile, '{}');
       fs.writeFileSync(shellManifest, '{}');
       fs.mkdirSync(hostTemp, { recursive: true });
       fs.writeFileSync(path.join(hostTemp, 'state.json'), '{}');
@@ -259,9 +452,11 @@ describe('runtime / uninstall & windows shims', () => {
 
       const removed = removeExtraFiles(tmp);
       assert.ok(removed.includes(payloadFile));
+      assert.ok(removed.includes(refreshAttemptFile));
       assert.ok(removed.includes(shellManifest));
       assert.ok(removed.includes(hostTemp));
       assert.ok(removed.includes(hudDir));
+      assert.equal(fs.existsSync(refreshAttemptFile), false);
       assert.equal(fs.existsSync(keepFile), true);
 
       const settingsPath = path.join(tmp, 'settings.json');

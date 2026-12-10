@@ -11,6 +11,7 @@ import * as modelsMod from './quota/models.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const WINDOWS_CREDENTIAL_REFRESH_DEBOUNCE_MS = 30 * 1000;
+const STALE_REFRESH_ATTEMPT_TMP_AGE_MS = 60 * 1000;
 export const BACKGROUND_REFRESH_COOLDOWN_MS = 15 * 1000;
 export const BACKGROUND_REFRESH_ATTEMPT_COOLDOWN_MS = BACKGROUND_REFRESH_COOLDOWN_MS;
 export const RESET_EXPIRY_DEBOUNCE_MS = 2 * 1000;
@@ -19,29 +20,99 @@ const refreshAttempts = new Map();
 
 function buildRefreshAttemptKey(tok, lastRefreshed, payload) {
   const tokHash = cacheMod.getTokenHash(tok) || '';
-  return JSON.stringify([
+  return cacheMod.hashCacheKey(JSON.stringify([
     tokHash,
     lastRefreshed,
     payload?.expiresAt ?? null,
     payload?.data ?? null,
     payload?.providerQuota ?? null,
-  ]);
+  ]));
 }
 
-function shouldThrottleRefreshAttempt(cachePath, attemptKey, now) {
-  const scope = path.resolve(cachePath || 'default');
-  const prev = refreshAttempts.get(scope);
-  if (!prev || prev.fingerprint !== attemptKey) return false;
-  return now >= prev.at && now - prev.at < BACKGROUND_REFRESH_ATTEMPT_COOLDOWN_MS;
+export function resolveRefreshAttemptPath(cachePath) {
+  if (typeof cachePath !== 'string' || !cachePath.trim()) return null;
+  return `${path.resolve(cachePath.trim())}.refresh-attempt.json`;
 }
 
-function recordRefreshAttempt(cachePath, attemptKey, now) {
-  const scope = path.resolve(cachePath || 'default');
+function isWithinRefreshAttemptCooldown(prev, attemptKey, now) {
+  return Boolean(
+    prev
+    && typeof prev === 'object'
+    && typeof prev.at === 'number'
+    && Number.isFinite(prev.at)
+    && prev.fingerprint === attemptKey
+    && now >= prev.at
+    && now - prev.at < BACKGROUND_REFRESH_ATTEMPT_COOLDOWN_MS,
+  );
+}
+
+function setMemoryRefreshAttempt(scope, record) {
   if (refreshAttempts.size >= 64 && !refreshAttempts.has(scope)) {
     const oldest = refreshAttempts.keys().next().value;
     if (oldest !== undefined) refreshAttempts.delete(oldest);
   }
-  refreshAttempts.set(scope, { at: now, fingerprint: attemptKey });
+  refreshAttempts.set(scope, record);
+}
+
+function resolveRefreshScope(cachePath) {
+  return typeof cachePath === 'string' && cachePath.trim()
+    ? path.resolve(cachePath.trim())
+    : path.resolve('default');
+}
+
+function shouldThrottleRefreshAttempt(cachePath, attemptKey, now) {
+  const scope = resolveRefreshScope(cachePath);
+  if (isWithinRefreshAttemptCooldown(refreshAttempts.get(scope), attemptKey, now)) return true;
+
+  const attemptFile = resolveRefreshAttemptPath(cachePath);
+  if (!attemptFile) return false;
+  try {
+    const diskPrev = JSON.parse(fs.readFileSync(attemptFile, 'utf8'));
+    if (isWithinRefreshAttemptCooldown(diskPrev, attemptKey, now)) {
+      setMemoryRefreshAttempt(scope, { at: diskPrev.at, fingerprint: diskPrev.fingerprint });
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function sweepStaleRefreshAttemptTmps(attemptFile, now) {
+  const dir = path.dirname(attemptFile);
+  const prefix = `${path.basename(attemptFile)}.`;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const fileName of entries) {
+    if (!fileName.startsWith(prefix) || !fileName.endsWith('.tmp')) continue;
+    const full = path.join(dir, fileName);
+    try {
+      const st = fs.statSync(full);
+      if (st.isFile() && now - st.mtimeMs > STALE_REFRESH_ATTEMPT_TMP_AGE_MS) {
+        fs.rmSync(full, { force: true });
+      }
+    } catch {}
+  }
+}
+
+function recordRefreshAttempt(cachePath, attemptKey, now) {
+  const scope = resolveRefreshScope(cachePath);
+  const record = { at: now, fingerprint: attemptKey };
+  setMemoryRefreshAttempt(scope, record);
+
+  const attemptFile = resolveRefreshAttemptPath(cachePath);
+  if (!attemptFile) return;
+  const tmpFile = `${attemptFile}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(attemptFile), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmpFile, JSON.stringify(record), { mode: 0o600 });
+    fs.renameSync(tmpFile, attemptFile);
+    sweepStaleRefreshAttemptTmps(attemptFile, now);
+  } catch {
+    try { fs.rmSync(tmpFile, { force: true }); } catch {}
+  }
 }
 
 export function resolveQuotaRoots(
@@ -79,11 +150,12 @@ export function buildRefreshArgs(cachePath, roots) {
   return args;
 }
 
-function triggerBackgroundRefresh({ cachePath, roots } = {}) {
+export function triggerBackgroundRefresh({ cachePath, roots, spawnFn = spawn } = {}) {
   try {
-    const subprocess = spawn(process.execPath, buildRefreshArgs(cachePath, roots), {
+    const subprocess = spawnFn(process.execPath, buildRefreshArgs(cachePath, roots), {
       detached: true,
       stdio: 'ignore',
+      windowsHide: true,
       env: { ...process.env, NODE_USE_ENV_PROXY: '1' },
     });
     subprocess.unref();

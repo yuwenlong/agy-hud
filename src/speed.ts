@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import type { StdinData, TranscriptData } from './types.ts';
 
 const MIN_API_DELTA_MS = 500;
+const SPEED_CACHE_KEPT = 32;
+const STALE_TMP_AGE_MS = 60 * 1000;
 
 interface SpeedState {
   apiDurationMs: number;
@@ -37,13 +39,72 @@ function readState(file: string): SpeedState | null {
   }
 }
 
-function writeState(file: string, state: SpeedState): void {
+function sweepSpeedEntries(dir: string, entries: string[], now: number): string[] {
+  const jsonFiles: string[] = [];
+  for (const fileName of entries) {
+    const full = path.join(dir, fileName);
+    if (fileName.endsWith('.tmp')) {
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && now - st.mtimeMs > STALE_TMP_AGE_MS) {
+          fs.rmSync(full, { force: true });
+        }
+      } catch {}
+      continue;
+    }
+    if (fileName.endsWith('.json')) {
+      jsonFiles.push(full);
+    }
+  }
+  return jsonFiles;
+}
+
+export function pruneSpeedCache(dir: string, now = Date.now(), keepFile?: string): void {
+  let entries: string[];
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    entries = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const jsonFiles = sweepSpeedEntries(dir, entries, now);
+  if (jsonFiles.length <= SPEED_CACHE_KEPT) return;
+  const keepPath = keepFile ? path.resolve(keepFile) : null;
+  const byAge = jsonFiles
+    .flatMap((file) => {
+      try {
+        const st = fs.statSync(file);
+        return st.isFile() ? [{ file: path.resolve(file), mtime: st.mtimeMs }] : [];
+      } catch {
+        return [];
+      }
+    })
+    .sort((a, b) => a.mtime - b.mtime);
+  if (byAge.length <= SPEED_CACHE_KEPT) return;
+  const evictCount = byAge.length - SPEED_CACHE_KEPT;
+  let evicted = 0;
+  for (const { file } of byAge) {
+    if (evicted >= evictCount) break;
+    if (keepPath && file === keepPath) continue;
+    try {
+      fs.rmSync(file, { force: true });
+      evicted += 1;
+    } catch {}
+  }
+}
+
+function writeState(file: string, state: SpeedState, now = Date.now()): void {
+  const tmp = `${file}.${process.pid}.${now}.tmp`;
+  try {
+    const dir = path.dirname(file);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
     fs.renameSync(tmp, file);
-  } catch {}
+    pruneSpeedCache(dir, now, file);
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {}
+  }
 }
 
 export function getOutputSpeed(stdin: StdinData, dataDir: string, transcript?: TranscriptData): number | null {

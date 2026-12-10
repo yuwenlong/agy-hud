@@ -1,5 +1,6 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -613,6 +614,152 @@ describe('quota / getQuota orchestrator', () => {
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
+    });
+
+    test('throttles backgroundRefresh across isolated processes via disk attempt file and degrades cleanly on write failure', async () => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-quota-xproc-'));
+      try {
+        const cachePath = path.join(tmp, 'quota-cache.json');
+        const attemptPath = quotaModule.resolveRefreshAttemptPath(cachePath);
+        assert.equal(attemptPath, `${path.resolve(cachePath)}.refresh-attempt.json`);
+
+        const tokenA = { accessToken: 'xproc-token-A', sourcePath: path.join(tmp, 'oauth_creds.json') };
+        const tokenB = { accessToken: 'xproc-token-B', sourcePath: path.join(tmp, 'oauth_creds.json') };
+        const baseNow = 1_700_000_000_000;
+
+        quotaModule.writeCache(
+          [{ id: 'gemini-3-pro', remainingFraction: 0.4, resetTime: new Date(baseNow + 3_600_000).toISOString() }],
+          tokenA,
+          null,
+          null,
+          null,
+          cachePath,
+          baseNow - 60_000,
+        );
+
+        const quotaUrl = new URL('../runtime/quota.mjs', import.meta.url).href;
+        const invokeIsolated = (now, tok) => {
+          const script = [
+            `import { getQuota } from ${JSON.stringify(quotaUrl)};`,
+            'let refreshes = 0;',
+            'await getQuota({',
+            '  fast: true,',
+            `  now: ${JSON.stringify(now)},`,
+            `  cachePath: ${JSON.stringify(cachePath)},`,
+            `  tokenReader: () => (${JSON.stringify(tok)}),`,
+            '  backgroundRefresh: () => { refreshes += 1; },',
+            '});',
+            'process.stdout.write(String(refreshes));',
+          ].join('\n');
+          const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+          assert.equal(res.status, 0, res.stderr || res.stdout);
+          return Number(res.stdout.trim());
+        };
+
+        // Pre-seed stale (>60s) and active (<60s) .tmp files alongside attemptPath
+        const staleAttemptTmp = `${attemptPath}.99999.tmp`;
+        const activeAttemptTmp = `${attemptPath}.88888.tmp`;
+        fs.writeFileSync(staleAttemptTmp, '{}');
+        fs.writeFileSync(activeAttemptTmp, '{}');
+        fs.utimesSync(staleAttemptTmp, new Date(baseNow - 120_000), new Date(baseNow - 120_000));
+        fs.utimesSync(activeAttemptTmp, new Date(baseNow - 5_000), new Date(baseNow - 5_000));
+
+        // 1. First isolated process triggers backgroundRefresh and writes compact SHA-256 disk throttle record
+        assert.equal(invokeIsolated(baseNow, tokenA), 1);
+        assert.equal(fs.existsSync(attemptPath), true);
+        if (process.platform !== 'win32') {
+          assert.equal(fs.statSync(attemptPath).mode & 0o777, 0o600);
+        }
+        const rawAttemptText = fs.readFileSync(attemptPath, 'utf8');
+        const parsedAttempt = JSON.parse(rawAttemptText);
+        assert.match(parsedAttempt.fingerprint, /^[0-9a-f]{64}$/, 'fingerprint must be a 64-char SHA-256 hex digest');
+        assert.equal(rawAttemptText.includes('gemini-3-pro'), false, 'disk attempt record must not embed raw quota payload');
+        assert.equal(fs.existsSync(staleAttemptTmp), false, 'stale refresh-attempt .tmp (>60s) must be cleaned');
+        assert.equal(fs.existsSync(activeAttemptTmp), true, 'active refresh-attempt .tmp (<60s) must be preserved');
+
+        // 2. Second completely isolated process within 15s is throttled via disk file
+        assert.equal(invokeIsolated(baseNow + 5_000, tokenA), 0);
+
+        // 3. After 15s cooldown expires, isolated process is allowed to refresh again
+        assert.equal(invokeIsolated(baseNow + 15_000, tokenA), 1);
+
+        // 4. Within 15s cooldown, changing token invalidates attemptKey and allows refresh immediately
+        assert.equal(invokeIsolated(baseNow + 16_000, tokenB), 1);
+
+        // 5. Within 15s cooldown, updating cache lastRefreshed invalidates attemptKey and allows refresh
+        quotaModule.writeCache(
+          [{ id: 'gemini-3-pro', remainingFraction: 0.4, resetTime: new Date(baseNow + 3_600_000).toISOString() }],
+          tokenA,
+          null,
+          null,
+          null,
+          cachePath,
+          baseNow - 40_000,
+        );
+        assert.equal(invokeIsolated(baseNow + 17_000, tokenA), 1);
+
+        // 6. Corrupt JSON in .refresh-attempt.json does not throw or throttle and gets overwritten cleanly
+        fs.writeFileSync(attemptPath, '{corrupt-json', { mode: 0o600 });
+        assert.equal(invokeIsolated(baseNow + 18_000, tokenA), 1);
+        assert.equal(JSON.parse(fs.readFileSync(attemptPath, 'utf8')).at, baseNow + 18_000);
+
+        // 7. Clock rollback (disk at > now) does not throttle and resets attempt timestamp to current now
+        const validFingerprint = JSON.parse(fs.readFileSync(attemptPath, 'utf8')).fingerprint;
+        fs.writeFileSync(attemptPath, JSON.stringify({ at: baseNow + 120_000, fingerprint: validFingerprint }), { mode: 0o600 });
+        assert.equal(invokeIsolated(baseNow + 19_000, tokenA), 1);
+        assert.equal(JSON.parse(fs.readFileSync(attemptPath, 'utf8')).at, baseNow + 19_000);
+
+        // 8. Write failure on disk attempt file degrades silently to in-memory throttle without leaving .tmp
+        const badDir = path.join(tmp, 'unwritable-attempt');
+        fs.mkdirSync(badDir, { recursive: true });
+        const badCachePath = path.join(badDir, 'cache.json');
+        const badAttemptPath = quotaModule.resolveRefreshAttemptPath(badCachePath);
+        fs.mkdirSync(badAttemptPath, { recursive: true }); // causes renameSync to fail with EISDIR
+        let badRefreshes = 0;
+        await getQuota({
+          fast: true,
+          now: baseNow,
+          cachePath: badCachePath,
+          tokenReader: () => tokenA,
+          backgroundRefresh: () => { badRefreshes += 1; },
+        });
+        await getQuota({
+          fast: true,
+          now: baseNow + 1_000,
+          cachePath: badCachePath,
+          tokenReader: () => tokenA,
+          backgroundRefresh: () => { badRefreshes += 1; },
+        });
+        assert.equal(badRefreshes, 1, 'should fall back to in-memory throttling when disk write fails');
+        assert.equal(fs.readdirSync(badDir).some((f) => f.endsWith('.tmp')), false, 'must clean .tmp on write failure');
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+
+    test('triggerBackgroundRefresh passes windowsHide: true, detached, stdio ignore, proxy env, and unrefs child', () => {
+      let captured = null;
+      let unrefCalls = 0;
+      const cachePath = '/tmp/custom-quota-cache.json';
+      const roots = ['/tmp/root-a', '/tmp/root-b'];
+
+      quotaModule.triggerBackgroundRefresh({
+        cachePath,
+        roots,
+        spawnFn: (cmd, args, opts) => {
+          captured = { cmd, args, opts };
+          return { unref: () => { unrefCalls += 1; } };
+        },
+      });
+
+      assert.ok(captured, 'spawnFn must be invoked');
+      assert.equal(captured.cmd, process.execPath);
+      assert.deepEqual(captured.args, quotaModule.buildRefreshArgs(cachePath, roots));
+      assert.equal(captured.opts.detached, true);
+      assert.equal(captured.opts.stdio, 'ignore');
+      assert.equal(captured.opts.windowsHide, true);
+      assert.equal(captured.opts.env.NODE_USE_ENV_PROXY, '1');
+      assert.equal(unrefCalls, 1);
     });
   });
 

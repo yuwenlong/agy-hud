@@ -1,7 +1,7 @@
 // The only code (with runtime/quota) that runs external programs or resolves filesystem paths.
 // Logic (src/**/*.ts) runs caged and asks for probes by name; it never chooses a command line
 // and never sees OAuth access tokens or secret credential files.
-import { exec, execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import nodeModule from 'node:module';
@@ -242,38 +242,125 @@ function readTranscriptSlice(filePath, start, end) {
   }
 }
 
-function readSubagentMapCache(cacheFile) {
-  if (!cacheFile) return null;
-  try {
-    const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      typeof raw.realpath === 'string' &&
-      typeof raw.ino === 'number' &&
-      typeof raw.size === 'number' &&
-      Number.isSafeInteger(raw.size) &&
-      raw.size >= 0 &&
-      Array.isArray(raw.ids)
-    ) {
-      return raw;
-    }
-  } catch {}
-  return null;
+const SUBAGENT_MAP_VERSION = 2;
+const SUBAGENT_MAP_MAX_ENTRIES = 16;
+const SUBAGENT_MAP_STALE_TMP_MS = 60 * 1000;
+const SUBAGENT_MAP_TMP_PREFIX = 'agy-subagent-map.json.';
+
+function sanitizeSubagentMapEntry(raw) {
+  if (
+    !raw ||
+    typeof raw !== 'object' ||
+    Array.isArray(raw) ||
+    typeof raw.ino !== 'number' ||
+    !Number.isFinite(raw.ino) ||
+    typeof raw.size !== 'number' ||
+    !Number.isSafeInteger(raw.size) ||
+    raw.size < 0 ||
+    !Array.isArray(raw.ids)
+  ) {
+    return null;
+  }
+  return {
+    ino: raw.ino,
+    size: raw.size,
+    ids: raw.ids.filter((id) => typeof id === 'string' && VALID_SUBAGENT_ID.test(id)).slice(-128),
+    todoFiles: Array.isArray(raw.todoFiles)
+      ? raw.todoFiles.filter((p) => typeof p === 'string' && TODO_MD_PATH_RE.test(p)).slice(-32)
+      : [],
+    updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+  };
 }
 
-function writeSubagentMapCache(dataDir, cacheFile, entry) {
+function readSubagentMapCache(cacheFile) {
+  const entries = Object.create(null);
+  if (!cacheFile) return entries;
+  try {
+    const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return entries;
+    if (raw.version === SUBAGENT_MAP_VERSION && raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) {
+      for (const [key, val] of Object.entries(raw.entries)) {
+        if (typeof key !== 'string' || !key) continue;
+        const entry = sanitizeSubagentMapEntry(val);
+        if (entry) entries[key] = entry;
+      }
+      return entries;
+    }
+    if (typeof raw.realpath === 'string' && raw.realpath) {
+      const legacy = sanitizeSubagentMapEntry(raw);
+      if (legacy) entries[raw.realpath] = legacy;
+    }
+  } catch {}
+  return entries;
+}
+
+function pruneSubagentMapEntries(entries) {
+  const ordered = Object.entries(entries);
+  if (ordered.length <= SUBAGENT_MAP_MAX_ENTRIES) return entries;
+  ordered.sort((a, b) => (b[1].updatedAt ?? 0) - (a[1].updatedAt ?? 0));
+  const pruned = Object.create(null);
+  for (const [key, val] of ordered.slice(0, SUBAGENT_MAP_MAX_ENTRIES)) {
+    pruned[key] = val;
+  }
+  return pruned;
+}
+
+function nextSubagentMapTimestamp(entries) {
+  let maxTs = 0;
+  for (const val of Object.values(entries)) {
+    if (typeof val?.updatedAt === 'number' && val.updatedAt > maxTs) maxTs = val.updatedAt;
+  }
+  return Math.max(Date.now(), maxTs + 1);
+}
+
+function sweepStaleSubagentMapTmpFiles(dataDir, now = Date.now()) {
+  try {
+    for (const name of fs.readdirSync(dataDir)) {
+      if (!name.startsWith(SUBAGENT_MAP_TMP_PREFIX) || !name.endsWith('.tmp')) continue;
+      const full = path.join(dataDir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && now - st.mtimeMs > SUBAGENT_MAP_STALE_TMP_MS) {
+          fs.rmSync(full, { force: true });
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+function writeSubagentMapCache(dataDir, cacheFile, entries) {
   if (!dataDir || !cacheFile) return;
-  const tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`;
+  const pruned = pruneSubagentMapEntries(entries);
+  const payload = { version: SUBAGENT_MAP_VERSION, entries: pruned };
+  const tmp = `${cacheFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
     fs.renameSync(tmp, cacheFile);
+    sweepStaleSubagentMapTmpFiles(dataDir);
   } catch {
     try {
       fs.rmSync(tmp, { force: true });
     } catch {}
   }
+}
+
+function mergeAndWriteSubagentMapEntry(dataDir, cacheFile, realTranscript, nextEntry, priorEntry = null) {
+  if (!dataDir || !cacheFile) return;
+  const latest = readSubagentMapCache(cacheFile);
+  const existing = Object.hasOwn(latest, realTranscript) ? latest[realTranscript] : null;
+  const changedConcurrently = !priorEntry
+    || !existing
+    || existing.size !== priorEntry.size
+    || existing.updatedAt !== priorEntry.updatedAt;
+  if (existing && existing.ino === nextEntry.ino && existing.size > nextEntry.size && changedConcurrently) {
+    return;
+  }
+  latest[realTranscript] = {
+    ...nextEntry,
+    updatedAt: nextSubagentMapTimestamp(latest),
+  };
+  writeSubagentMapCache(dataDir, cacheFile, latest);
 }
 
 function scanTranscriptIncremental(transcriptPath, dataDir) {
@@ -285,16 +372,26 @@ function scanTranscriptIncremental(transcriptPath, dataDir) {
     if (!st.isFile()) return empty;
 
     const cacheFile = dataDir ? path.join(dataDir, 'agy-subagent-map.json') : null;
-    const cached = readSubagentMapCache(cacheFile);
     if (st.size === 0) {
-      if (cacheFile && cached && cached.realpath === realTranscript) {
-        try { fs.rmSync(cacheFile, { force: true }); } catch {}
+      if (cacheFile) {
+        const latest = readSubagentMapCache(cacheFile);
+        if (Object.hasOwn(latest, realTranscript)) {
+          delete latest[realTranscript];
+          if (Object.keys(latest).length === 0) {
+            try { fs.rmSync(cacheFile, { force: true }); } catch {}
+          } else {
+            writeSubagentMapCache(dataDir, cacheFile, latest);
+          }
+        }
       }
       return empty;
     }
 
+    const entries = readSubagentMapCache(cacheFile);
+    const cached = Object.hasOwn(entries, realTranscript) ? entries[realTranscript] : null;
     const maxBytes = 16 * 1024 * 1024;
-    const sameFile = Boolean(cached && cached.realpath === realTranscript && cached.ino === st.ino);
+    const sameFile = Boolean(cached && cached.ino === st.ino);
+    const priorEntry = sameFile ? { size: cached.size, updatedAt: cached.updatedAt } : null;
 
     let ids;
     let todoFiles;
@@ -311,25 +408,23 @@ function scanTranscriptIncremental(transcriptPath, dataDir) {
       const content = readTranscriptSlice(realTranscript, start, st.size);
       ids = extractSubagentIds(content, seedIds);
       todoFiles = extractTodoFilePaths(content, seedTodos);
-      writeSubagentMapCache(dataDir, cacheFile, {
-        realpath: realTranscript,
+      mergeAndWriteSubagentMapEntry(dataDir, cacheFile, realTranscript, {
         ino: st.ino,
         size: st.size,
         ids: ids.slice(-128),
         todoFiles: todoFiles.slice(-32),
-      });
+      }, priorEntry);
     } else {
       const start = Math.max(0, st.size - maxBytes);
       const content = readTranscriptSlice(realTranscript, start, st.size);
       ids = extractSubagentIds(content);
       todoFiles = extractTodoFilePaths(content);
-      writeSubagentMapCache(dataDir, cacheFile, {
-        realpath: realTranscript,
+      mergeAndWriteSubagentMapEntry(dataDir, cacheFile, realTranscript, {
         ino: st.ino,
         size: st.size,
         ids: ids.slice(-128),
         todoFiles: todoFiles.slice(-32),
-      });
+      }, priorEntry);
     }
     return { ids, todoFiles };
   } catch {
@@ -731,9 +826,14 @@ export function usagePaths(paths, env = process.env, setting = userSettings(path
   return resolveUsagePaths({ read: setting('display', 'externalUsagePath'), write: setting('display', 'externalUsageWritePath') }, paths.home, env);
 }
 
-export function probesToStart(setting) {
+export function probesToStart(setting, cwd = null) {
   const early = [];
-  if (setting('gitStatus', 'enabled') !== false && setting('jjStatus', 'enabled') !== true) early.push('git.status');
+  if (setting('gitStatus', 'enabled') !== false) {
+    const jjSetting = setting('jjStatus', 'enabled');
+    const skipGitForJj = jjSetting === true
+      || (jjSetting !== false && typeof cwd === 'string' && cwd.length > 0 && isJjRepo(cwd));
+    if (!skipGitForJj) early.push('git.status');
+  }
   if (setting('display', 'showUsage') !== false) early.push('agy.quota');
   return early;
 }
@@ -786,10 +886,87 @@ export function parseExtraCmdArg(argv = process.argv, env = process.env) {
   return (arg === '--extra-cmd' ? argv[index + 1] : arg.slice('--extra-cmd='.length)) || null;
 }
 
-export function runExtraCmd(cmd, timeout = 3000) {
+function killSpawnedChild(child, processGroup = false) {
+  if (!child) return;
+  if (processGroup && process.platform === 'win32') {
+    void terminateWindowsProcessTree(child).catch(() => {});
+  } else {
+    if (processGroup && Number.isSafeInteger(child.pid) && child.pid > 0) {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+    }
+    try { child.kill('SIGKILL'); } catch {}
+  }
+  try { child.stdout?.destroy(); } catch {}
+  try { child.stderr?.destroy(); } catch {}
+  try { child.unref?.(); } catch {}
+}
+
+export function runExtraCmd(cmd, timeout = 3000, options = {}) {
+  const signal = options?.signal;
+  if (typeof cmd !== 'string' || !cmd.trim() || signal?.aborted) {
+    return Promise.resolve(null);
+  }
+  const maxBuffer = 10 * 1024;
+  const isWin = process.platform === 'win32';
   return new Promise((resolve) => {
-    exec(cmd, { timeout, maxBuffer: 10 * 1024, windowsHide: true }, (error, stdout) => {
-      resolve(error ? null : String(stdout).trim() || null);
+    let child;
+    try {
+      child = isWin
+        ? spawn(process.env.ComSpec || process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', `"${cmd}"`], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            shell: false,
+          })
+        : spawn('/bin/sh', ['-c', cmd], {
+            detached: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+            shell: false,
+          });
+    } catch {
+      return resolve(null);
+    }
+
+    const chunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timer = null;
+
+    const finish = (value, kill = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (kill) killSpawnedChild(child, true);
+      resolve(value);
+    };
+    const onAbort = () => finish(null, true);
+
+    if (Number.isFinite(timeout) && timeout > 0) {
+      timer = setTimeout(() => finish(null, true), timeout);
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('error', () => {});
+    child.stdout?.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxBuffer) finish(null, true);
+      else chunks.push(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > maxBuffer) finish(null, true);
+    });
+    child.once('error', () => finish(null, true));
+    child.once('close', (code, sig) => {
+      if (code === 0 && !sig) {
+        finish(Buffer.concat(chunks).toString('utf8').trim() || null, false);
+      } else {
+        finish(null, false);
+      }
     });
   });
 }
@@ -802,48 +979,131 @@ export function createGitEnvironment(base = process.env) {
   return { ...base, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'Never', GIT_NO_LAZY_FETCH: '1' };
 }
 
-export function runGit(cwd, args, timeout, platform = process.platform) {
+export function runGit(cwd, args, timeout, platform = process.platform, options = {}) {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(new GitTimeoutError(`git ${args.join(' ')} aborted`));
+  }
   if (platform === 'win32') {
     const gitExecutable = resolveWindowsExecutable('git');
     if (!gitExecutable) return Promise.reject(new Error('Unable to resolve an absolute git.exe from PATH'));
-    return runGitInWorker(gitExecutable, cwd, args, timeout);
+    return runGitInWorker(gitExecutable, cwd, args, timeout, options);
   }
   return new Promise((resolve, reject) => {
-    execFile('git', [...args], {
-      cwd, timeout, maxBuffer: GIT_MAX_OUTPUT_BYTES, encoding: 'utf8', windowsHide: true, shell: false, env: createGitEnvironment(),
-    }, (error, stdout) => {
-      if (!error) resolve(stdout);
-      else reject(error.killed ? new GitTimeoutError(`git ${args.join(' ')} timed out`) : error);
+    let child;
+    try {
+      child = spawn('git', [...args], {
+        cwd,
+        env: createGitEnvironment(options?.env),
+        windowsHide: true,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      return reject(error);
+    }
+
+    const chunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timer = null;
+
+    const settle = (error, kill = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (!error) return resolve(Buffer.concat(chunks).toString('utf8'));
+      if (kill) killSpawnedChild(child, false);
+      reject(error);
+    };
+    const onAbort = () => settle(new GitTimeoutError(`git ${args.join(' ')} aborted`), true);
+
+    if (Number.isFinite(timeout) && timeout > 0) {
+      timer = setTimeout(() => settle(new GitTimeoutError(`git ${args.join(' ')} timed out`), true), timeout);
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('error', () => {});
+    child.stdout?.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > GIT_MAX_OUTPUT_BYTES) {
+        settle(new Error(`git output exceeded ${GIT_MAX_OUTPUT_BYTES} bytes`), true);
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > GIT_MAX_OUTPUT_BYTES) {
+        settle(new Error(`git stderr exceeded ${GIT_MAX_OUTPUT_BYTES} bytes`), true);
+      }
+    });
+    child.once('error', (error) => settle(error, true));
+    child.once('close', (code, sig) => {
+      if (code === 0 && !sig) settle(null, false);
+      else settle(new Error(sig ? `git killed by ${sig}` : `git exited with code ${code}`), false);
     });
   });
 }
 
-export function runGitInWorker(gitExecutable, cwd, args, timeout) {
+export function runGitInWorker(gitExecutable, cwd, args, timeout, options = {}) {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(new GitTimeoutError(`git ${args.join(' ')} aborted`));
+  }
   return new Promise((resolve, reject) => {
-    const worker = spawn(process.execPath, [SELF, '--git-worker', gitExecutable, cwd, ...args], {
-      env: createGitEnvironment(), windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
-    });
+    let worker;
+    try {
+      worker = spawn(process.execPath, [SELF, '--git-worker', gitExecutable, cwd, ...args], {
+        env: createGitEnvironment(options?.env), windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
+      });
+    } catch (error) {
+      return reject(error);
+    }
     const chunks = [];
     let bytes = 0;
     let settled = false;
-    const settle = (error) => {
+    let timer = null;
+    const settle = (error, kill = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       if (!error) return resolve(Buffer.concat(chunks).toString('utf8'));
-      if (worker.connected) worker.disconnect();
-      worker.stdout?.destroy();
-      worker.unref();
+      const wasConnected = worker.connected;
+      try { if (wasConnected) worker.disconnect(); } catch {}
+      try { worker.stdout?.destroy(); } catch {}
+      if (kill || !wasConnected) {
+        try { worker.kill('SIGKILL'); } catch {}
+      } else if (worker.exitCode === null && worker.signalCode === null) {
+        const fallbackKill = setTimeout(() => {
+          try { worker.kill('SIGKILL'); } catch {}
+        }, 1500);
+        fallbackKill.unref?.();
+        worker.once('exit', () => clearTimeout(fallbackKill));
+      }
+      try { worker.unref?.(); } catch {}
       reject(error);
     };
-    const timer = setTimeout(() => settle(new GitTimeoutError(`git ${args.join(' ')} timed out`)), timeout + WORKER_STARTUP_MS);
+    const onAbort = () => settle(new GitTimeoutError(`git ${args.join(' ')} aborted`), false);
+    if (Number.isFinite(timeout) && timeout > 0) {
+      timer = setTimeout(() => settle(new GitTimeoutError(`git ${args.join(' ')} timed out`), false), timeout + WORKER_STARTUP_MS);
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    worker.stdout?.on('error', () => {});
     worker.stdout?.on('data', (chunk) => {
       bytes += chunk.length;
-      if (bytes > GIT_MAX_OUTPUT_BYTES) settle(new Error(`git output exceeded ${GIT_MAX_OUTPUT_BYTES} bytes`));
+      if (bytes > GIT_MAX_OUTPUT_BYTES) settle(new Error(`git output exceeded ${GIT_MAX_OUTPUT_BYTES} bytes`), false);
       else chunks.push(chunk);
     });
-    worker.once('error', (error) => settle(error));
-    worker.once('close', (code) => settle(code === 0 ? null : new Error(`git exited with code ${code}`)));
+    worker.once('error', (error) => settle(error, false));
+    worker.once('close', (code, sig) => {
+      if (code === 0 && !sig) settle(null, false);
+      else settle(new Error(sig ? `git killed by ${sig}` : `git exited with code ${code}`), false);
+    });
   });
 }
 
@@ -852,7 +1112,7 @@ export async function terminateWindowsProcessTree(child, spawnImpl = spawn, envi
   const pid = child.pid;
   const taskkillPath = resolveTaskkillPath(environment);
   if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || !taskkillPath) {
-    child.kill();
+    try { child.kill('SIGKILL'); } catch {}
     return;
   }
   await new Promise((resolve) => {
@@ -862,17 +1122,24 @@ export async function terminateWindowsProcessTree(child, spawnImpl = spawn, envi
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (fallback && child.exitCode === null && child.signalCode === null) child.kill();
+      if (fallback && child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
       resolve();
     };
     let killer;
     try {
       killer = spawnImpl(taskkillPath, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, shell: false, stdio: 'ignore' });
     } catch {
-      child.kill();
+      try { child.kill('SIGKILL'); } catch {}
       return resolve();
     }
-    timer = setTimeout(() => { killer.kill(); finish(true); }, TREE_KILL_TIMEOUT_MS);
+    killer.unref?.();
+    timer = setTimeout(() => {
+      try { killer.kill('SIGKILL'); } catch {}
+      finish(true);
+    }, TREE_KILL_TIMEOUT_MS);
+    timer.unref?.();
     killer.once('error', () => finish(true));
     killer.once('exit', (code) => finish(code !== 0));
   });
@@ -904,11 +1171,12 @@ export function resolveWindowsExecutable(name, environment = process.env, resolv
   return null;
 }
 
-async function untrustedConfigOverrides(cwd) {
+async function untrustedConfigOverrides(cwd, signal) {
   const overrides = ['-c', 'core.quotePath=false', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never'];
+  if (signal?.aborted) return overrides;
   let listed;
   try {
-    listed = await runGit(cwd, ['config', '--show-scope', '-z', '--get-regexp', '^filter\\.'], 1000);
+    listed = await runGit(cwd, ['config', '--show-scope', '-z', '--get-regexp', '^filter\\.'], 1000, process.platform, { signal });
   } catch {
     return overrides;
   }
@@ -964,9 +1232,61 @@ export const JJ_ARGS = ['--ignore-working-copy', '--at-operation=@', '--no-pager
   'change_id.shortest(8) ++ "\\x1f" ++ self.local_bookmarks().map(|bookmark| bookmark.name()).join("\\x1e") ++ "\\x1f" ++ '
   + 'if(self.empty(), "0", "1") ++ "\\x1f" ++ if(self.conflict(), "1", "0")'];
 
-const run = (file, args, options) => new Promise((resolve) => {
-  execFile(file, args, { encoding: 'utf8', windowsHide: true, shell: false, ...options }, (error, stdout) => resolve(error ? null : stdout));
-});
+const run = (file, args, options = {}) => {
+  const { cwd, timeout, maxBuffer = 1024 * 1024, signal, env } = options ?? {};
+  if (signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(file, args, {
+        cwd,
+        env,
+        windowsHide: true,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      return resolve(null);
+    }
+
+    const chunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timer = null;
+
+    const finish = (value, kill = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (kill) killSpawnedChild(child, false);
+      resolve(value);
+    };
+    const onAbort = () => finish(null, true);
+
+    if (Number.isFinite(timeout) && timeout > 0) {
+      timer = setTimeout(() => finish(null, true), timeout);
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('error', () => {});
+    child.stdout?.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxBuffer) finish(null, true);
+      else chunks.push(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > maxBuffer) finish(null, true);
+    });
+    child.once('error', () => finish(null, true));
+    child.once('close', (code, sig) => {
+      finish(code === 0 && !sig ? Buffer.concat(chunks).toString('utf8') : null, false);
+    });
+  });
+};
 
 // ---- subcommands & facts
 
@@ -1074,14 +1394,18 @@ function replaceFile(file, text) {
 // ---- Probes
 
 export function createProbes({ cwd, argv = process.argv, env = process.env, paths, usage = { read: null, write: null }, early = [] }) {
+  const controller = new AbortController();
+  const { signal } = controller;
   const extraCmd = parseExtraCmdArg(argv, env);
-  const extra = extraCmd ? runExtraCmd(extraCmd) : Promise.resolve(null);
+  const extra = extraCmd ? runExtraCmd(extraCmd, 3000, { signal }) : Promise.resolve(null);
   let overrides;
   const git = async (args, timeout, safe = true) => {
     if (typeof cwd !== 'string' || !cwd) return null;
+    if (signal.aborted) return { error: 'timeout' };
     try {
-      const prefix = safe ? await (overrides ??= untrustedConfigOverrides(cwd)) : [];
-      return { stdout: await runGit(cwd, [...prefix, ...args], timeout) };
+      const prefix = safe ? await (overrides ??= untrustedConfigOverrides(cwd, signal)) : [];
+      if (signal.aborted) return { error: 'timeout' };
+      return { stdout: await runGit(cwd, [...prefix, ...args], timeout, process.platform, { signal }) };
     } catch (error) {
       return { error: error instanceof GitTimeoutError ? 'timeout' : 'failed' };
     }
@@ -1155,13 +1479,14 @@ export function createProbes({ cwd, argv = process.argv, env = process.env, path
     'git.hooks': () => countGitHooks(),
     'git.repo': () => resolveGitRepoRemote(),
     jj: async () => {
+      if (signal.aborted) return null;
       const dir = typeof cwd === 'string' && isJjRepo(cwd) ? realDirectory(cwd) : null;
       const jj = process.platform === 'win32' ? resolveWindowsExecutable('jj') : 'jj';
-      return dir && jj ? run(jj, JJ_ARGS, { cwd: dir, timeout: 2000, maxBuffer: 16 * 1024 }) : null;
+      return dir && jj ? run(jj, JJ_ARGS, { cwd: dir, timeout: 2000, maxBuffer: 16 * 1024, signal }) : null;
     },
     memory: async () => {
       if (process.platform === 'linux') return { meminfo: readText('/proc/meminfo')?.text ?? null };
-      if (process.platform === 'darwin') return { vmStat: await run('/usr/bin/vm_stat', [], { timeout: 1000 }) };
+      if (process.platform === 'darwin') return { vmStat: await run('/usr/bin/vm_stat', [], { timeout: 1000, signal }) };
       return {};
     },
     extra: () => extra,
@@ -1192,6 +1517,9 @@ export function createProbes({ cwd, argv = process.argv, env = process.env, path
     return answers;
   };
   ask.start = () => early.forEach(once);
+  ask.dispose = () => {
+    if (!controller.signal.aborted) controller.abort();
+  };
   return ask;
 }
 
@@ -1205,7 +1533,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === SELF && process.argv[2]
   const git = spawn(gitExecutable, args, { cwd, env: createGitEnvironment(), windowsHide: true, shell: false, stdio: ['ignore', 'inherit', 'ignore'] });
   git.once('error', () => process.exit(1));
   git.once('exit', (code) => process.exit(code ?? 1));
-  process.once('disconnect', () => {
-    void terminateWindowsProcessTree(git).finally(() => process.exit(1));
-  });
+  const shutdown = () => void terminateWindowsProcessTree(git).finally(() => process.exit(1));
+  if (!process.connected) shutdown();
+  else process.once('disconnect', shutdown);
 }

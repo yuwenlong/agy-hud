@@ -6,28 +6,96 @@ import { resolveAntigravityPath } from './paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REMOTE_PKG_URL = 'https://raw.githubusercontent.com/yuwenlong/agy-hud/main/package.json';
+export const MAX_RESPONSE_BYTES = 256 * 1024;
 const STATUS_FILE = resolveAntigravityPath('agy-hud-update-status.json');
 
-export function fetchRemoteVersion(url = REMOTE_PKG_URL) {
+export function fetchRemoteVersion(url = REMOTE_PKG_URL, optionsOrTimeout = 10_000) {
+  const rawTimeout = typeof optionsOrTimeout === 'number' ? optionsOrTimeout : optionsOrTimeout?.timeoutMs;
+  const timeoutMs = typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 10_000;
+  const getImpl = typeof optionsOrTimeout === 'object' && typeof optionsOrTimeout?.getImpl === 'function'
+    ? optionsOrTimeout.getImpl
+    : https.get;
+
   return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
-    const req = https.get(parsed, { timeout: 10_000 }, (response) => {
-      if (response.statusCode !== 200) {
-        response.resume();
-        return reject(new Error(`Failed to fetch version: ${response.statusCode}`));
-      }
-      const chunks = [];
-      response.on('data', (chunk) => chunks.push(chunk));
-      response.on('end', () => {
-        try {
-          const pkg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          resolve(pkg.version);
-        } catch (err) {
-          reject(err);
+    let settled = false;
+    let wallTimer = null;
+    const finishResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      if (wallTimer !== null) clearTimeout(wallTimer);
+      resolve(value);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      if (wallTimer !== null) clearTimeout(wallTimer);
+      reject(err);
+    };
+
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (err) {
+      finishReject(err);
+      return;
+    }
+
+    let req;
+    wallTimer = setTimeout(() => {
+      const err = new Error('Request timed out');
+      finishReject(err);
+      try { req?.destroy(err); } catch {}
+    }, timeoutMs);
+    wallTimer.unref?.();
+
+    try {
+      req = getImpl(parsed, { timeout: timeoutMs }, (response) => {
+        response.on('error', finishReject);
+        response.on('close', () => {
+          if (!response.complete) {
+            finishReject(new Error('Response closed prematurely'));
+          }
+        });
+        if (response.statusCode !== 200) {
+          finishReject(new Error(`Failed to fetch version: ${response.statusCode}`));
+          response.resume();
+          try { req?.destroy(); } catch {}
+          return;
         }
+        const chunks = [];
+        let totalBytes = 0;
+        response.on('data', (chunk) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            const err = new Error('Response too large');
+            finishReject(err);
+            try { req?.destroy(err); } catch {}
+            return;
+          }
+          chunks.push(buf);
+        });
+        response.on('end', () => {
+          try {
+            const pkg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            finishResolve(pkg.version);
+          } catch (err) {
+            finishReject(err);
+          }
+        });
       });
+    } catch (err) {
+      finishReject(err);
+      return;
+    }
+
+    req.on('timeout', () => {
+      const err = new Error('Request timed out');
+      finishReject(err);
+      try { req.destroy(err); } catch {}
     });
-    req.on('error', reject);
+    req.on('error', finishReject);
   });
 }
 
